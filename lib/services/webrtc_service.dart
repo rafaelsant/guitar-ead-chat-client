@@ -2,6 +2,31 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+import 'chat_encryptor.dart';
+
+class ChatMessage {
+  final String id;
+  final String senderId;
+  final String senderName;
+  final String text;
+  final DateTime timestamp;
+  final String? replyToId;
+  final String? replyToSenderName;
+  final String? replyToText;
+  final bool isEdited;
+
+  ChatMessage({
+    required this.id,
+    required this.senderId,
+    required this.senderName,
+    required this.text,
+    required this.timestamp,
+    this.replyToId,
+    this.replyToSenderName,
+    this.replyToText,
+    this.isEdited = false,
+  });
+}
 
 class RemoteParticipant {
   final String userId;
@@ -27,10 +52,10 @@ class RemoteParticipant {
 
   void setVolume(double val) {
     volume = val;
-    // In WebRTC web platform, we can adjust the volume directly on the html audio element,
-    // which corresponds to renderer.srcObject.getAudioTracks().first or the HTML element.
-    // For this PoC, we update the slider value local state.
-    // renderer.volume = volume;
+    final audioTracks = stream.getAudioTracks();
+    if (audioTracks.isNotEmpty) {
+      Helper.setVolume(val, audioTracks.first);
+    }
   }
 }
 
@@ -45,6 +70,7 @@ class WebRTCService extends ChangeNotifier {
   bool _isJoined = false;
   bool _isMuted = false;
   bool _isCameraOn = true;
+  bool _noiseSuppressionEnabled = false;
   String? _roomId;
   String? _callType; // "p2p" or "sfu"
   String? _myUserId;
@@ -57,6 +83,10 @@ class WebRTCService extends ChangeNotifier {
   String? _selectedAudioInputId;
   List<MediaDeviceInfo> _audioDevices = [];
 
+  // Local username cached for chat
+  String? _myUsername;
+  final List<ChatMessage> _mockMessages = [];
+
   // Track metadata mapping sent by the server: TrackID -> (UserID, Username)
   final Map<String, Map<String, String>> _trackMetadata = {};
   
@@ -68,6 +98,7 @@ class WebRTCService extends ChangeNotifier {
   bool get isJoined => _isJoined;
   bool get isMuted => _isMuted;
   bool get isCameraOn => _isCameraOn;
+  bool get noiseSuppressionEnabled => _noiseSuppressionEnabled;
   String? get roomId => _roomId;
   String? get callType => _callType;
   List<RemoteParticipant> get remoteParticipants => _remoteParticipants;
@@ -75,6 +106,9 @@ class WebRTCService extends ChangeNotifier {
   RTCVideoRenderer? get localRenderer => _localRenderer;
   List<MediaDeviceInfo> get audioDevices => _audioDevices;
   String? get selectedAudioInputId => _selectedAudioInputId;
+  List<ChatMessage> get mockMessages => _mockMessages;
+  String? get myUsername => _myUsername;
+  String? get myUserId => _myUserId;
 
   // Fetch list of available audio input devices
   Future<void> loadAudioDevices() async {
@@ -96,7 +130,7 @@ class WebRTCService extends ChangeNotifier {
     notifyListeners();
     if (_localStream != null) {
       // Re-capture local media with the new device ID
-      await _reacquireLocalStream();
+      await _reacquireLocalAudioTrack();
     }
   }
 
@@ -112,6 +146,7 @@ class WebRTCService extends ChangeNotifier {
   }) async {
     _roomId = roomId;
     _callType = callType;
+    _myUsername = username;
     notifyListeners();
 
     try {
@@ -288,14 +323,170 @@ class WebRTCService extends ChangeNotifier {
         debugPrint("Signaling error: ${payload['error']}");
         _cleanup();
         break;
+
+      case 'chat':
+        final String messageId = payload['id'] ?? DateTime.now().microsecondsSinceEpoch.toString();
+        final String senderId = payload['senderId'];
+        final String senderName = payload['senderName'];
+        final String? encryptedData = payload['encryptedData'];
+        final timestampStr = payload['timestamp'];
+        final timestamp = timestampStr != null ? DateTime.parse(timestampStr) : DateTime.now();
+
+        String text = '';
+        String? replyToId;
+        String? replyToSenderName;
+        String? replyToText;
+        bool isEdited = false;
+
+        if (encryptedData != null && _roomId != null) {
+          final String roomKey = ChatEncryptor.deriveKeyFromRoomId(_roomId!);
+          final decrypted = ChatEncryptor.decrypt(encryptedData, roomKey);
+          text = decrypted['text'] ?? '';
+          replyToId = decrypted['replyToId'];
+          replyToSenderName = decrypted['replyToSenderName'];
+          replyToText = decrypted['replyToText'];
+          isEdited = decrypted['isEdited'] ?? false;
+        } else {
+          text = payload['text'] ?? '';
+        }
+
+        final existingIndex = _mockMessages.indexWhere((m) => m.id == messageId);
+        final newMessage = ChatMessage(
+          id: messageId,
+          senderId: senderId,
+          senderName: senderName,
+          text: text,
+          timestamp: timestamp,
+          replyToId: replyToId,
+          replyToSenderName: replyToSenderName,
+          replyToText: replyToText,
+          isEdited: isEdited,
+        );
+
+        if (existingIndex != -1) {
+          _mockMessages[existingIndex] = newMessage;
+        } else {
+          _mockMessages.add(newMessage);
+        }
+        notifyListeners();
+        break;
+
+      case 'delete_chat':
+        final String messageId = payload['messageId'];
+        _mockMessages.removeWhere((m) => m.id == messageId);
+        notifyListeners();
+        break;
     }
+  }
+
+  // Send a chat message over signaling WebSocket (mock fallback)
+  void sendMockChatMessage(String text, {String? replyToId, String? replyToSenderName, String? replyToText}) {
+    if (_channel == null || _myUserId == null || _roomId == null) return;
+    final String roomKey = ChatEncryptor.deriveKeyFromRoomId(_roomId!);
+    final String messageId = DateTime.now().microsecondsSinceEpoch.toString();
+
+    final Map<String, dynamic> msgPayload = {
+      'text': text,
+      if (replyToId != null) 'replyToId': replyToId,
+      if (replyToSenderName != null) 'replyToSenderName': replyToSenderName,
+      if (replyToText != null) 'replyToText': replyToText,
+    };
+
+    final encryptedData = ChatEncryptor.encrypt(msgPayload, roomKey);
+
+    final payload = {
+      'type': 'chat',
+      'payload': {
+        'id': messageId,
+        'senderId': _myUserId,
+        'senderName': _myUsername ?? 'User',
+        'encryptedData': encryptedData,
+        'timestamp': DateTime.now().toIso8601String(),
+      }
+    };
+    _channel!.sink.add(jsonEncode(payload));
+
+    // Add locally for immediately rendering
+    _mockMessages.add(ChatMessage(
+      id: messageId,
+      senderId: _myUserId!,
+      senderName: _myUsername ?? 'User',
+      text: text,
+      timestamp: DateTime.now(),
+      replyToId: replyToId,
+      replyToSenderName: replyToSenderName,
+      replyToText: replyToText,
+    ));
+    notifyListeners();
+  }
+
+  // Edit a chat message (mock fallback)
+  void editMockChatMessage(String messageId, String newText) {
+    if (_channel == null || _roomId == null) return;
+    final String roomKey = ChatEncryptor.deriveKeyFromRoomId(_roomId!);
+
+    final index = _mockMessages.indexWhere((m) => m.id == messageId);
+    if (index == -1) return;
+    final original = _mockMessages[index];
+
+    final Map<String, dynamic> msgPayload = {
+      'text': newText,
+      if (original.replyToId != null) 'replyToId': original.replyToId,
+      if (original.replyToSenderName != null) 'replyToSenderName': original.replyToSenderName,
+      if (original.replyToText != null) 'replyToText': original.replyToText,
+      'isEdited': true,
+    };
+
+    final encryptedData = ChatEncryptor.encrypt(msgPayload, roomKey);
+
+    final payload = {
+      'type': 'chat',
+      'payload': {
+        'id': messageId,
+        'senderId': original.senderId,
+        'senderName': original.senderName,
+        'encryptedData': encryptedData,
+        'timestamp': original.timestamp.toIso8601String(),
+      }
+    };
+    _channel!.sink.add(jsonEncode(payload));
+
+    // Update locally
+    _mockMessages[index] = ChatMessage(
+      id: messageId,
+      senderId: original.senderId,
+      senderName: original.senderName,
+      text: newText,
+      timestamp: original.timestamp,
+      replyToId: original.replyToId,
+      replyToSenderName: original.replyToSenderName,
+      replyToText: original.replyToText,
+      isEdited: true,
+    );
+    notifyListeners();
+  }
+
+  // Delete a chat message (mock fallback)
+  void deleteMockChatMessage(String messageId) {
+    if (_channel == null) return;
+    final payload = {
+      'type': 'delete_chat',
+      'payload': {
+        'messageId': messageId,
+      }
+    };
+    _channel!.sink.add(jsonEncode(payload));
+
+    // Remove locally
+    _mockMessages.removeWhere((m) => m.id == messageId);
+    notifyListeners();
   }
 
   // Set up local MediaStream containing raw audio and ideal video
   Future<void> _acquireLocalStream() async {
     final Map<String, dynamic> mediaConstraints = {
       'audio': {
-        'noiseSuppression': false,
+        'noiseSuppression': _noiseSuppressionEnabled,
         'autoGainControl': false,
         'echoCancellation': false,
         'channelCount': 2,
@@ -318,7 +509,7 @@ class WebRTCService extends ChangeNotifier {
       try {
         final Map<String, dynamic> fallbackConstraints = {
           'audio': {
-            'noiseSuppression': false,
+            'noiseSuppression': _noiseSuppressionEnabled,
             'autoGainControl': false,
             'echoCancellation': false,
             if (_selectedAudioInputId != null && _selectedAudioInputId!.isNotEmpty) 'deviceId': _selectedAudioInputId,
@@ -358,39 +549,57 @@ class WebRTCService extends ChangeNotifier {
     }
   }
 
-  // Hot-swap audio tracks on device selection change
-  Future<void> _reacquireLocalStream() async {
+  // Hot-swap audio tracks on device selection change or constraint toggles
+  Future<void> _reacquireLocalAudioTrack() async {
     if (_localStream == null) return;
 
-    final oldTracks = _localStream!.getTracks();
-    for (var track in oldTracks) {
-      track.stop();
+    final Map<String, dynamic> audioConstraints = {
+      'audio': {
+        'noiseSuppression': _noiseSuppressionEnabled,
+        'autoGainControl': false,
+        'echoCancellation': false,
+        'channelCount': 2,
+        if (_selectedAudioInputId != null && _selectedAudioInputId!.isNotEmpty)
+          'deviceId': _selectedAudioInputId,
+      },
+      'video': false,
+    };
+
+    try {
+      final newStream = await navigator.mediaDevices.getUserMedia(audioConstraints);
+      if (newStream.getAudioTracks().isEmpty) {
+        debugPrint("No audio tracks found in new stream.");
+        return;
+      }
+      final newAudioTrack = newStream.getAudioTracks().first;
+
       if (_peerConnection != null) {
-        // Remove old track from sender if active
         final senders = await _peerConnection!.getSenders();
-        for (var sender in senders) {
-          if (sender.track?.id == track.id) {
-            await _peerConnection!.removeTrack(sender);
-          }
-        }
+        final audioSender = senders.firstWhere(
+          (s) => s.track?.kind == 'audio',
+          orElse: () => throw Exception("Audio sender not found"),
+        );
+        await audioSender.replaceTrack(newAudioTrack);
+        debugPrint("Successfully replaced audio track in RTCRtpSender.");
       }
-    }
 
-    await _acquireLocalStream();
-
-    if (_peerConnection != null && _localStream != null) {
-      _localStream!.getTracks().forEach((track) {
-        _peerConnection!.addTrack(track, _localStream!);
-      });
-      // Trigger local renegotiation
-      if (_callType == 'sfu') {
-        final offer = await _peerConnection!.createOffer({});
-        await _peerConnection!.setLocalDescription(offer);
-        _channel!.sink.add(jsonEncode({
-          'type': 'offer',
-          'payload': {'sdp': offer.sdp}
-        }));
+      // Stop old audio tracks
+      final oldAudioTracks = _localStream!.getAudioTracks();
+      for (var track in oldAudioTracks) {
+        track.stop();
+        _localStream!.removeTrack(track);
       }
+
+      // Add the new audio track to local stream
+      _localStream!.addTrack(newAudioTrack);
+
+      // Apply mute state
+      newAudioTrack.enabled = !_isMuted;
+
+      notifyListeners();
+      debugPrint("Successfully hot-swapped audio track locally.");
+    } catch (e) {
+      debugPrint("Error hot-swapping local audio track: $e");
     }
   }
 
@@ -616,14 +825,27 @@ class WebRTCService extends ChangeNotifier {
     _cleanup();
   }
 
+  // Toggle noise suppression dynamically
+  Future<void> toggleNoiseSuppression() async {
+    _noiseSuppressionEnabled = !_noiseSuppressionEnabled;
+    notifyListeners();
+    if (_localStream != null) {
+      await _reacquireLocalAudioTrack();
+      debugPrint("Noise suppression toggled to: $_noiseSuppressionEnabled.");
+    }
+  }
+
   void _cleanup() {
     _isConnected = false;
     _isJoined = false;
     _isMuted = false;
     _isCameraOn = true;
+    _noiseSuppressionEnabled = false;
     _roomId = null;
     _callType = null;
     _myUserId = null;
+    _myUsername = null;
+    _mockMessages.clear();
     _p2pPartnerId = null;
     _p2pPartnerName = null;
     _queuedCandidates.clear();

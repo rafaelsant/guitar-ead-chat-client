@@ -1,5 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'firebase_options.dart';
 import 'screens/room_screen.dart';
 import 'services/auth_service.dart';
 import 'services/webrtc_service.dart';
@@ -10,13 +14,15 @@ void main() async {
   // In Flutter Web, we try initializing Firebase. If configurations are missing, it falls back gracefully to Mock mode.
   // Note: Standard firebase_core packages throw exceptions if project setup hasn't been done.
   // We wrap this in a try-catch to enable instant local developer testing.
-  dynamic firebaseAuth;
-  dynamic firebaseFirestore;
+  FirebaseAuth? firebaseAuth;
+  FirebaseFirestore? firebaseFirestore;
 
   try {
-    // Attempt standard web initialization if config values exist
-    // For local PoC dev bypass, we do not require these parameters.
-    // await Firebase.initializeApp();
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+    firebaseAuth = FirebaseAuth.instance;
+    firebaseFirestore = FirebaseFirestore.instance;
   } catch (e) {
     debugPrint("Firebase could not be initialized: $e. Falling back to Mock mode.");
   }

@@ -1,0 +1,18 @@
+{
+  "firestore": {
+    "rules": "firebase/firestore.rules",
+    "indexes": "firebase/firestore.indexes.json"
+  },
+  "flutter": {
+    "platforms": {
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "guitar-ead-chat",
+          "configurations": {
+            "web": "1:27096592544:web:92ea43b2a5af25ef17d9c5"
+          }
+        }
+      }
+    }
+  }
+}

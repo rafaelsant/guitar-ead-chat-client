@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:math';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:provider/provider.dart';
 import '../services/auth_service.dart';
 import '../services/webrtc_service.dart';
+import '../services/chat_encryptor.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 class RoomScreen extends StatefulWidget {
   const RoomScreen({super.key});
@@ -42,6 +46,42 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   // Focus layout: active pinned participant ID
   String? _pinnedParticipantId;
 
+  // Chat States
+  bool _isChatOpen = false;
+  int _rightPanelTabIndex = 0;
+  DateTime _joinTime = DateTime.now();
+  StreamSubscription<QuerySnapshot>? _chatSubscription;
+  List<Map<String, dynamic>> _liveMessages = [];
+  final TextEditingController _chatInputController = TextEditingController();
+  final ScrollController _chatScrollController = ScrollController();
+  String? _roomSecretKey;
+  Map<String, dynamic>? _replyingTo;
+  Map<String, dynamic>? _editingMessage;
+  bool _inviteOnly = true;
+  List<Map<String, dynamic>> _scheduledMeetings = [];
+  StreamSubscription<QuerySnapshot>? _meetingsSubscription;
+  bool _showCalendarView = true;
+  DateTime _calendarFocusedMonth = DateTime.now();
+  DateTime _selectedCalendarDay = DateTime.now();
+
+  // Navigation & Multi-Room Layout States
+  String _currentView = 'dashboard'; // 'dashboard' or 'room'
+  String? _viewingRoomId;
+  Stream<QuerySnapshot>? _roomsStream;
+  List<Map<String, dynamic>> _mockRooms = [];
+  final ValueNotifier<int> _dialogRebuildNotifier = ValueNotifier<int>(0);
+
+  // Direct Message States
+  bool _isViewingDM = false;
+  String? _dmPartnerName;
+  List<Map<String, dynamic>> _mockDMs = [];
+
+  static const List<Map<String, String>> _allMockUsers = [
+    {'uid': 'userSlash', 'displayName': 'Slash', 'email': 'slash@guitar.ead'},
+    {'uid': 'userPage', 'displayName': 'Page', 'email': 'page@guitar.ead'},
+    {'uid': 'userJimi', 'displayName': 'Jimi', 'email': 'jimi@guitar.ead'},
+  ];
+
   @override
   void initState() {
     super.initState();
@@ -50,11 +90,25 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       duration: const Duration(milliseconds: 1500),
     )..repeat(reverse: true);
 
+    _mockRooms = [
+      {'roomId': 'musicians-lounge', 'name': 'Musicians Lounge', 'hostId': 'host123', 'createdAt': Timestamp.now()},
+      {'roomId': 'guitar-lessons-101', 'name': 'Guitar Lessons 101', 'hostId': 'host456', 'createdAt': Timestamp.fromDate(DateTime.now().subtract(const Duration(hours: 1)))},
+      {'roomId': 'acoustic-jam', 'name': 'Acoustic Jam Session', 'hostId': 'host789', 'createdAt': Timestamp.fromDate(DateTime.now().subtract(const Duration(hours: 2)))},
+    ];
+
+    _roomsStream = FirebaseFirestore.instance
+        .collection('rooms')
+        .snapshots();
+
     // Deep Linking parser: check for room query parameter
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final urlRoom = Uri.base.queryParameters['room'];
       if (urlRoom != null && urlRoom.isNotEmpty) {
-        _roomController.text = urlRoom;
+        setState(() {
+          _roomController.text = urlRoom;
+          _viewingRoomId = urlRoom;
+          _currentView = 'room';
+        });
       }
       // Load audio hardware list
       Provider.of<WebRTCService>(context, listen: false).loadAudioDevices();
@@ -62,7 +116,27 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   }
 
   @override
+  void setState(VoidCallback fn) {
+    if (mounted) {
+      super.setState(fn);
+      _dialogRebuildNotifier.value++;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final auth = Provider.of<AuthService>(context, listen: false);
+    if (auth.isAuthenticated && _meetingsSubscription == null && !auth.isMockMode) {
+      _listenToScheduledMeetings(auth);
+    } else if (auth.isAuthenticated && auth.isMockMode && _scheduledMeetings.isEmpty) {
+      _listenToScheduledMeetings(auth);
+    }
+  }
+
+  @override
   void dispose() {
+    _dialogRebuildNotifier.dispose();
     _pulseController.dispose();
     _roomController.dispose();
     _usernameController.dispose();
@@ -70,7 +144,316 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     _invitesController.dispose();
     _roomSubscription?.cancel();
     _sessionCountdownTimer?.cancel();
+    _chatSubscription?.cancel();
+    _meetingsSubscription?.cancel();
+    _chatInputController.dispose();
+    _chatScrollController.dispose();
     super.dispose();
+  }
+
+  void _listenToScheduledMeetings(AuthService auth) {
+    if (auth.isMockMode) {
+      setState(() {
+        _scheduledMeetings = [
+          {
+            'id': 'meet1',
+            'roomId': 'guitar-lessons-101',
+            'hostId': 'host123',
+            'hostName': 'Hendrix',
+            'scheduledTime': DateTime.now().add(const Duration(hours: 2)),
+            'invitees': [auth.currentUser?.email ?? ''],
+            'color': '#8B5CF6',
+          },
+          {
+            'id': 'meet2',
+            'roomId': 'acoustic-jam',
+            'hostId': 'host456',
+            'hostName': 'Slash',
+            'scheduledTime': DateTime.now().add(const Duration(days: 1)),
+            'invitees': [auth.currentUser?.email ?? ''],
+            'color': '#10B981',
+          }
+        ];
+      });
+      return;
+    }
+
+    final email = auth.currentUser?.email.toLowerCase() ?? '';
+    _meetingsSubscription?.cancel();
+    _meetingsSubscription = FirebaseFirestore.instance
+        .collection('meetings')
+        .where(
+          Filter.or(
+            Filter('hostId', isEqualTo: auth.currentUser?.uid),
+            Filter('invitees', arrayContains: email),
+          ),
+        )
+        .snapshots()
+        .listen((snap) {
+      if (mounted) {
+        final list = snap.docs.map((doc) {
+          final data = doc.data();
+          data['id'] = doc.id;
+          return data;
+        }).where((data) {
+          final ts = data['scheduledTime'];
+          DateTime mDate;
+          if (ts is Timestamp) {
+            mDate = ts.toDate();
+          } else if (ts is DateTime) {
+            mDate = ts;
+          } else {
+            return false;
+          }
+          // Only show upcoming meetings (including meetings starting in the last 10 minutes)
+          return mDate.isAfter(DateTime.now().subtract(const Duration(minutes: 10)));
+        }).toList();
+
+        setState(() {
+          _scheduledMeetings = list;
+        });
+      }
+    }, onError: (e) {
+      debugPrint("Error listening to scheduled meetings: $e");
+    });
+  }
+
+  Future<void> _showScheduleMeetingDialog(AuthService auth) async {
+    final roomIdController = TextEditingController(text: 'room-${Random().nextInt(900000) + 100000}');
+    final inviteesController = TextEditingController();
+    DateTime selectedDateTime = DateTime.now().add(const Duration(minutes: 30));
+    String selectedColor = '#8B5CF6';
+
+    await showDialog(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              backgroundColor: const Color(0xFF15141F),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              title: const Text("Schedule a Meeting", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text("ROOM ID", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 6),
+                    TextField(
+                      controller: roomIdController,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: _inputDecoration(Icons.meeting_room),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text("INVITE EMAILS (COMMA-SEPARATED)", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 6),
+                    TextField(
+                      controller: inviteesController,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: _inputDecoration(Icons.mail_outline),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text("DATE & TIME", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 8),
+                    InkWell(
+                      onTap: () async {
+                        final date = await showDatePicker(
+                          context: context,
+                          initialDate: selectedDateTime,
+                          firstDate: DateTime.now(),
+                          lastDate: DateTime.now().add(const Duration(days: 365)),
+                        );
+                        if (date != null) {
+                          final time = await showTimePicker(
+                            context: context,
+                            initialTime: TimeOfDay.fromDateTime(selectedDateTime),
+                          );
+                          if (time != null) {
+                            setDialogState(() {
+                              selectedDateTime = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+                            });
+                          }
+                        }
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1E1C2E),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              "${selectedDateTime.day.toString().padLeft(2, '0')}/${selectedDateTime.month.toString().padLeft(2, '0')}/${selectedDateTime.year} at ${selectedDateTime.hour.toString().padLeft(2, '0')}:${selectedDateTime.minute.toString().padLeft(2, '0')}",
+                              style: const TextStyle(color: Colors.white, fontSize: 13),
+                            ),
+                            const Icon(Icons.calendar_today, color: Color(0xFF8B5CF6), size: 18),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text("SELECT COLOR CATEGORY", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceAround,
+                      children: [
+                        '#8B5CF6', // Violet
+                        '#10B981', // Emerald
+                        '#F59E0B', // Amber
+                        '#EF4444', // Crimson
+                        '#6366F1', // Indigo
+                      ].map((hexStr) {
+                        final color = Color(int.parse(hexStr.replaceAll('#', '0xFF')));
+                        final isSelected = selectedColor == hexStr;
+                        return InkWell(
+                          onTap: () {
+                            setDialogState(() {
+                              selectedColor = hexStr;
+                            });
+                          },
+                          child: Container(
+                            width: 32,
+                            height: 32,
+                            decoration: BoxDecoration(
+                              color: color,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: isSelected ? Colors.white : Colors.transparent,
+                                width: 2.5,
+                              ),
+                              boxShadow: isSelected
+                                  ? [
+                                      BoxShadow(
+                                        color: color.withOpacity(0.5),
+                                        blurRadius: 8,
+                                        spreadRadius: 2,
+                                      )
+                                    ]
+                                  : null,
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text("CANCEL", style: TextStyle(color: Colors.white54)),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF8B5CF6)),
+                  onPressed: () async {
+                    final targetRoomId = roomIdController.text.trim();
+                    if (targetRoomId.isEmpty) return;
+
+                    final inviteesList = inviteesController.text
+                        .split(',')
+                        .map((e) => e.trim().toLowerCase())
+                        .where((e) => e.isNotEmpty)
+                        .toList();
+
+                    if (auth.isMockMode) {
+                      setState(() {
+                        _scheduledMeetings.add({
+                          'id': DateTime.now().millisecondsSinceEpoch.toString(),
+                          'roomId': targetRoomId,
+                          'hostId': auth.currentUser!.uid,
+                          'hostName': auth.currentUser!.displayName,
+                          'scheduledTime': selectedDateTime,
+                          'invitees': inviteesList,
+                          'color': selectedColor,
+                        });
+                      });
+                    } else {
+                      await FirebaseFirestore.instance.collection('meetings').add({
+                        'roomId': targetRoomId,
+                        'hostId': auth.currentUser!.uid,
+                        'hostName': auth.currentUser!.displayName,
+                        'scheduledTime': Timestamp.fromDate(selectedDateTime),
+                        'invitees': inviteesList,
+                        'color': selectedColor,
+                        'createdAt': FieldValue.serverTimestamp(),
+                      });
+                    }
+                    Navigator.pop(context);
+                  },
+                  child: const Text("SCHEDULE", style: TextStyle(color: Colors.white)),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _generateRandomRoomId() {
+    final randomVal = Random().nextInt(900000) + 100000;
+    setState(() {
+      _roomController.text = 'room-$randomVal';
+    });
+  }
+
+  void _copyInviteLink(String roomId) {
+    final origin = Uri.base.origin;
+    final link = "$origin/?room=$roomId";
+    Clipboard.setData(ClipboardData(text: link));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text("Invite link copied to clipboard: $link")),
+    );
+  }
+
+  void _exportToGoogleCalendar(Map<String, dynamic> meeting) async {
+    final roomId = meeting['roomId'] ?? '';
+    final title = Uri.encodeComponent("Guitar Class - Room: $roomId");
+    
+    final ts = meeting['scheduledTime'];
+    DateTime startDateTime;
+    if (ts is Timestamp) {
+      startDateTime = ts.toDate();
+    } else if (ts is DateTime) {
+      startDateTime = ts;
+    } else {
+      startDateTime = DateTime.now();
+    }
+    
+    final endDateTime = startDateTime.add(const Duration(minutes: 40));
+    
+    String formatUtc(DateTime dt) {
+      final utc = dt.toUtc();
+      return "${utc.year}${utc.month.toString().padLeft(2, '0')}${utc.day.toString().padLeft(2, '0')}T${utc.hour.toString().padLeft(2, '0')}${utc.minute.toString().padLeft(2, '0')}${utc.second.toString().padLeft(2, '0')}Z";
+    }
+    
+    final datesStr = "${formatUtc(startDateTime)}/${formatUtc(endDateTime)}";
+    
+    final origin = Uri.base.origin;
+    final joinLink = "$origin/?room=$roomId";
+    final description = Uri.encodeComponent("Please join the online guitar class using the following link:\n$joinLink\n\nEnjoy the class!");
+    
+    final location = Uri.encodeComponent(joinLink);
+    final invitees = List<String>.from(meeting['invitees'] ?? []);
+    final guestsStr = invitees.isNotEmpty ? "&add=${Uri.encodeComponent(invitees.join(','))}" : "";
+    
+    final urlStr = "https://calendar.google.com/calendar/render?action=TEMPLATE&text=$title&dates=$datesStr&details=$description&location=$location$guestsStr";
+    
+    final uri = Uri.parse(urlStr);
+    try {
+      if (await canLaunchUrl(uri)) {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Could not launch Google Calendar")),
+        );
+      }
+    } catch (e) {
+      debugPrint("Error exporting to Google Calendar: $e");
+    }
   }
 
   // Lobby & Connection Logic
@@ -104,6 +487,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         timeLimitMinutes: _timeLimitMinutes,
       );
       _startSessionCountdown(_timeLimitMinutes * 60);
+      _onJoinedRoom(roomId, true);
       setState(() {
         _isConnecting = false;
       });
@@ -127,6 +511,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             .where((e) => e.isNotEmpty)
             .toList();
 
+        final String generatedKey = ChatEncryptor.generateRandomKey();
+        _roomSecretKey = generatedKey;
+
         await roomRef.set({
           'roomId': roomId,
           'name': roomId,
@@ -137,6 +524,12 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           'pendingRequests': [],
           'maxParticipants': _selectedCallType == 'p2p' ? 2 : _maxParticipants,
           'timeLimitMinutes': _selectedCallType == 'p2p' ? 120 : _timeLimitMinutes,
+          'inviteOnly': _inviteOnly,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+
+        await roomRef.collection('secrets').doc('keys').set({
+          'roomKey': generatedKey,
           'createdAt': FieldValue.serverTimestamp(),
         });
 
@@ -149,10 +542,39 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         final hostId = data['hostId'];
         final invitedEmails = List<String>.from(data['invitedEmails'] ?? []);
         final allowedUserIds = List<String>.from(data['allowedUserIds'] ?? []);
+        final bool inviteOnly = data['inviteOnly'] ?? false;
+
+        // If the room is invite-only, block guests who are not on the invited list
+        if (inviteOnly &&
+            myUid != hostId &&
+            !allowedUserIds.contains(myUid) &&
+            !invitedEmails.contains(myEmail.toLowerCase())) {
+          setState(() {
+            _isConnecting = false;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text("This room is invite-only, and you are not on the guest list.")),
+          );
+          return;
+        }
 
         if (myUid == hostId ||
             allowedUserIds.contains(myUid) ||
             invitedEmails.contains(myEmail.toLowerCase())) {
+          // Self-healing: If current user is host but keys are missing, generate and write keys
+          if (myUid == hostId) {
+            final secretRef = roomRef.collection('secrets').doc('keys');
+            final secretSnap = await secretRef.get();
+            if (!secretSnap.exists) {
+              final String generatedKey = ChatEncryptor.generateRandomKey();
+              _roomSecretKey = generatedKey;
+              await secretRef.set({
+                'roomKey': generatedKey,
+                'createdAt': FieldValue.serverTimestamp(),
+              });
+            }
+          }
+
           // Invited or already allowed -> Add to allowed if not there, and connect
           if (!allowedUserIds.contains(myUid)) {
             await roomRef.update({
@@ -228,6 +650,25 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     String username,
     String callType,
   ) async {
+    final auth = Provider.of<AuthService>(context, listen: false);
+    if (!auth.isMockMode && _roomSecretKey == null) {
+      try {
+        final secretSnap = await FirebaseFirestore.instance
+            .collection('rooms')
+            .doc(roomId)
+            .collection('secrets')
+            .doc('keys')
+            .get();
+        if (secretSnap.exists) {
+          _roomSecretKey = secretSnap.data()?['roomKey'];
+        }
+      } catch (e) {
+        debugPrint("Error fetching room secret key: $e");
+      }
+    } else if (auth.isMockMode) {
+      _roomSecretKey = ChatEncryptor.deriveKeyFromRoomId(roomId);
+    }
+
     await webrtc.connect(
       wsUrl,
       roomId,
@@ -238,6 +679,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       timeLimitMinutes: _timeLimitMinutes,
     );
     _startSessionCountdown(_timeLimitMinutes * 60);
+    _onJoinedRoom(roomId, false);
     setState(() {
       _isConnecting = false;
     });
@@ -252,9 +694,19 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         .snapshots()
         .listen((snap) {
       if (snap.exists && mounted) {
+        final prevShowHistory = _firestoreRoomData?['showHistoryToGuests'] ?? true;
         setState(() {
           _firestoreRoomData = snap.data();
         });
+        
+        // Re-setup guest messages subscription if showHistoryToGuests updates
+        final isHost = _firestoreRoomData?['hostId'] == Provider.of<AuthService>(context, listen: false).currentUser?.uid;
+        if (!isHost) {
+          final newShowHistory = _firestoreRoomData?['showHistoryToGuests'] ?? true;
+          if (newShowHistory != prevShowHistory) {
+            _setupChatSubscription(roomId, newShowHistory);
+          }
+        }
       }
     });
   }
@@ -328,32 +780,72 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       _usernameController.text = authService.currentUser!.displayName;
     }
 
-    return Scaffold(
-      backgroundColor: const Color(0xFF0F0E17),
-      appBar: _buildAppBar(authService, webrtcService),
-      body: _buildMainBody(authService, webrtcService),
-    );
+    final double screenWidth = MediaQuery.of(context).size.width;
+    final bool isWide = screenWidth >= 950;
+
+    if (isWide) {
+      return Scaffold(
+        backgroundColor: const Color(0xFF0F0E17),
+        body: Row(
+          children: [
+            SizedBox(
+              width: 250,
+              child: _buildSidebar(context, authService, webrtcService, isDrawer: false),
+            ),
+            const VerticalDivider(width: 1, color: Color(0xFF262438)),
+            Expanded(
+              child: Scaffold(
+                backgroundColor: Colors.transparent,
+                appBar: _buildAppBar(authService, webrtcService, showHeaderBrand: false),
+                body: _buildMainContent(authService, webrtcService),
+              ),
+            ),
+          ],
+        ),
+      );
+    } else {
+      return Scaffold(
+        backgroundColor: const Color(0xFF0F0E17),
+        drawer: Drawer(
+          child: _buildSidebar(context, authService, webrtcService, isDrawer: true),
+        ),
+        appBar: _buildAppBar(authService, webrtcService, showHeaderBrand: true),
+        body: _buildMainContent(authService, webrtcService),
+      );
+    }
   }
 
   // App Bar
-  AppBar _buildAppBar(AuthService auth, WebRTCService webrtc) {
+  AppBar _buildAppBar(AuthService auth, WebRTCService webrtc, {required bool showHeaderBrand}) {
     return AppBar(
       backgroundColor: const Color(0xFF15141F),
       elevation: 0,
       title: Row(
         children: [
-          const Icon(Icons.audiotrack, color: Color(0xFFD53F8C)),
-          const SizedBox(width: 8),
-          Text(
-            "Guitar EAD Chat",
-            style: TextStyle(
-              fontWeight: FontWeight.bold,
-              foreground: Paint()
-                ..shader = const LinearGradient(
-                  colors: [Color(0xFFEC4899), Color(0xFF8B5CF6)],
-                ).createShader(const Rect.fromLTWH(0.0, 0.0, 200.0, 70.0)),
+          if (showHeaderBrand) ...[
+            const Icon(Icons.audiotrack, color: Color(0xFFD53F8C)),
+            const SizedBox(width: 8),
+            Text(
+              "Guitar EAD Chat",
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                foreground: Paint()
+                  ..shader = const LinearGradient(
+                    colors: [Color(0xFFEC4899), Color(0xFF8B5CF6)],
+                  ).createShader(const Rect.fromLTWH(0.0, 0.0, 200.0, 70.0)),
+              ),
             ),
-          ),
+          ] else
+            Text(
+              _currentView == 'dashboard'
+                  ? "Calendar & Dashboard"
+                  : "Room: ${_viewingRoomId ?? ''}",
+              style: const TextStyle(
+                fontWeight: FontWeight.bold,
+                color: Colors.white,
+                fontSize: 16,
+              ),
+            ),
         ],
       ),
       actions: [
@@ -451,15 +943,987 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     );
   }
 
-  // Switch display between Lobby, Connect Setup, and Call View
-  Widget _buildMainBody(AuthService auth, WebRTCService webrtc) {
-    if (webrtc.isJoined) {
+  Future<void> _showCreateChannelDialog(AuthService auth) async {
+    final controller = TextEditingController();
+    await showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          backgroundColor: const Color(0xFF15141F),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Text("Create a Channel", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+          content: TextField(
+            controller: controller,
+            style: const TextStyle(color: Colors.white),
+            decoration: InputDecoration(
+              labelText: "Channel ID",
+              labelStyle: const TextStyle(color: Colors.white38),
+              prefixIcon: const Icon(Icons.tag, color: Color(0xFF8B5CF6)),
+              filled: true,
+              fillColor: const Color(0xFF1E1C2E),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text("CANCEL", style: TextStyle(color: Colors.white54)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF8B5CF6)),
+              onPressed: () {
+                final channelId = controller.text.trim();
+                if (channelId.isNotEmpty) {
+                  _selectRoom(channelId, auth);
+                  Navigator.pop(context);
+                }
+              },
+              child: const Text("CREATE", style: TextStyle(color: Colors.white)),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  String _dmRoomId(String uid1, String uid2) {
+    final sorted = [uid1, uid2]..sort();
+    return 'dm_${sorted[0]}_${sorted[1]}';
+  }
+
+  Future<void> _selectRoom(String roomId, AuthService auth) async {
+    setState(() {
+      _viewingRoomId = roomId;
+      _roomController.text = roomId;
+      _currentView = 'room';
+      _firestoreRoomData = null; // Clear old room data
+      _roomSecretKey = null; // Clear old key
+    });
+
+    if (auth.isMockMode) {
+      _roomSecretKey = ChatEncryptor.deriveKeyFromRoomId(roomId);
+      _setupChatSubscription(roomId, true);
+      return;
+    }
+
+    try {
+      final roomRef = FirebaseFirestore.instance.collection('rooms').doc(roomId);
+      final snap = await roomRef.get();
+      if (snap.exists) {
+        final data = snap.data()!;
+        final myUid = auth.currentUser!.uid;
+        final myEmail = auth.currentUser!.email;
+        final hostId = data['hostId'];
+        final invitedEmails = List<String>.from(data['invitedEmails'] ?? []);
+        final allowedUserIds = List<String>.from(data['allowedUserIds'] ?? []);
+        final bool inviteOnly = data['inviteOnly'] ?? false;
+
+        if (myUid == hostId ||
+            allowedUserIds.contains(myUid) ||
+            !inviteOnly ||
+            invitedEmails.contains(myEmail.toLowerCase())) {
+          // Authorized: add to allowed list if not present
+          if (!allowedUserIds.contains(myUid)) {
+            await roomRef.update({
+              'allowedUserIds': FieldValue.arrayUnion([myUid])
+            });
+          }
+          // Fetch secret key
+          final secretSnap = await roomRef.collection('secrets').doc('keys').get();
+          if (secretSnap.exists) {
+            _roomSecretKey = secretSnap.data()?['roomKey'];
+          }
+          _listenToRoomState(roomId);
+          _setupChatSubscription(roomId, true);
+        } else {
+          // Not authorized yet: listen to room state to see if they get allowed later
+          _listenToRoomState(roomId);
+        }
+      } else {
+        // Room doesn't exist yet: we will subscribe to it (empty chat)
+        _setupChatSubscription(roomId, true);
+      }
+    } catch (e) {
+      debugPrint("Error selecting room: $e");
+    }
+  }
+
+  Future<void> _showNewDMDialog(AuthService auth) async {
+    final searchController = TextEditingController();
+    List<Map<String, dynamic>> searchResults = [];
+    bool isSearching = false;
+
+    await showDialog(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            Future<void> search(String query) async {
+              if (query.length < 2) {
+                setDialogState(() => searchResults = []);
+                return;
+              }
+              setDialogState(() => isSearching = true);
+              final myUid = auth.currentUser!.uid;
+
+              if (auth.isMockMode) {
+                final q = query.toLowerCase();
+                setDialogState(() {
+                  searchResults = _allMockUsers
+                      .where((u) =>
+                          u['uid'] != myUid &&
+                          ((u['displayName'] ?? '').toLowerCase().contains(q) ||
+                              (u['email'] ?? '').toLowerCase().contains(q)))
+                      .map((u) => Map<String, dynamic>.from(u))
+                      .toList();
+                  isSearching = false;
+                });
+                return;
+              }
+
+              try {
+                final q = query.toLowerCase();
+                final byName = await FirebaseFirestore.instance
+                    .collection('users')
+                    .where('displayName', isGreaterThanOrEqualTo: query)
+                    .where('displayName', isLessThan: '${query}')
+                    .limit(5)
+                    .get();
+                final byEmail = await FirebaseFirestore.instance
+                    .collection('users')
+                    .where('email', isGreaterThanOrEqualTo: q)
+                    .where('email', isLessThan: '$q')
+                    .limit(5)
+                    .get();
+
+                final seen = <String>{};
+                final combined = [
+                  ...byName.docs.map((d) => d.data()),
+                  ...byEmail.docs.map((d) => d.data()),
+                ]
+                    .where((u) =>
+                        u['uid'] != myUid && seen.add(u['uid'] as String? ?? ''))
+                    .toList();
+
+                setDialogState(() {
+                  searchResults = combined;
+                  isSearching = false;
+                });
+              } catch (e) {
+                debugPrint("DM user search error: $e");
+                setDialogState(() => isSearching = false);
+              }
+            }
+
+            return AlertDialog(
+              backgroundColor: const Color(0xFF15141F),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              title: const Text(
+                "New Direct Message",
+                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+              ),
+              content: SizedBox(
+                width: 360,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: searchController,
+                      autofocus: true,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: InputDecoration(
+                        hintText: "Search by name or email...",
+                        hintStyle: const TextStyle(color: Colors.white38),
+                        prefixIcon: const Icon(Icons.search, color: Color(0xFF8B5CF6)),
+                        suffixIcon: isSearching
+                            ? const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF8B5CF6)),
+                                ),
+                              )
+                            : null,
+                        filled: true,
+                        fillColor: const Color(0xFF1E1C2E),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: const BorderSide(color: Color(0xFF8B5CF6), width: 1.5),
+                        ),
+                      ),
+                      onChanged: (v) => search(v.trim()),
+                    ),
+                    if (searchResults.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      ...searchResults.map((user) {
+                        final name = (user['displayName'] ?? '') as String;
+                        final email = (user['email'] ?? '') as String;
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: CircleAvatar(
+                            backgroundColor: const Color(0xFF8B5CF6),
+                            radius: 18,
+                            child: Text(
+                              name.isNotEmpty ? name[0].toUpperCase() : '?',
+                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                          title: Text(name, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                          subtitle: Text(email, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                          onTap: () async {
+                            Navigator.pop(context);
+                            await _findOrCreateDM(user, auth);
+                          },
+                        );
+                      }),
+                    ] else if (searchController.text.length >= 2 && !isSearching) ...[
+                      const SizedBox(height: 20),
+                      const Text(
+                        "No users found",
+                        style: TextStyle(color: Colors.white38, fontSize: 13),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text("Cancel", style: TextStyle(color: Colors.white54)),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _findOrCreateDM(Map<String, dynamic> targetUser, AuthService auth) async {
+    final myUid = auth.currentUser!.uid;
+    final theirUid = targetUser['uid'] as String? ?? '';
+    final theirName = targetUser['displayName'] as String? ?? 'Unknown';
+    final roomId = _dmRoomId(myUid, theirUid);
+
+    setState(() {
+      _isViewingDM = true;
+      _dmPartnerName = theirName;
+    });
+
+    if (auth.isMockMode) {
+      if (!_mockDMs.any((dm) => dm['roomId'] == roomId)) {
+        setState(() {
+          _mockDMs.add({
+            'roomId': roomId,
+            'type': 'dm',
+            'participantIds': [myUid, theirUid],
+            'participantNames': {
+              myUid: auth.currentUser!.displayName,
+              theirUid: theirName,
+            },
+            'allowedUserIds': [myUid, theirUid],
+          });
+        });
+      }
+      _selectRoom(roomId, auth);
+      return;
+    }
+
+    try {
+      final roomRef = FirebaseFirestore.instance.collection('rooms').doc(roomId);
+      final snap = await roomRef.get();
+
+      if (!snap.exists) {
+        final key = ChatEncryptor.generateRandomKey();
+        await roomRef.set({
+          'roomId': roomId,
+          'type': 'dm',
+          'hostId': myUid,
+          'participantIds': [myUid, theirUid],
+          'participantNames': {
+            myUid: auth.currentUser!.displayName,
+            theirUid: theirName,
+          },
+          'allowedUserIds': [myUid, theirUid],
+          'pendingRequests': [],
+          'invitedEmails': [],
+          'maxParticipants': 2,
+          'callType': 'p2p',
+          'timeLimitMinutes': 120,
+          'inviteOnly': true,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+        await roomRef.collection('secrets').doc('keys').set({
+          'roomKey': key,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+      }
+    } catch (e) {
+      debugPrint("Error creating DM room: $e");
+    }
+
+    _selectRoom(roomId, auth);
+  }
+
+  Widget _buildSidebar(BuildContext context, AuthService auth, WebRTCService webrtc, {required bool isDrawer}) {
+    return Container(
+      color: const Color(0xFF111019),
+      child: Column(
+        children: [
+          // Sidebar Header
+          Container(
+            padding: const EdgeInsets.fromLTRB(16, 48, 16, 24),
+            decoration: const BoxDecoration(
+              border: Border(bottom: BorderSide(color: Color(0xFF262438), width: 1.5)),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFFEC4899), Color(0xFF8B5CF6)],
+                    ),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(Icons.audiotrack, color: Colors.white, size: 20),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    "Guitar EAD",
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                      foreground: Paint()
+                        ..shader = const LinearGradient(
+                          colors: [Color(0xFFEC4899), Color(0xFF8B5CF6)],
+                        ).createShader(const Rect.fromLTWH(0.0, 0.0, 150.0, 40.0)),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // Menu & Navigation
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              children: [
+                // Workspace Menu Section
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  child: Text(
+                    "WORKSPACE",
+                    style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 1.5),
+                  ),
+                ),
+                _buildSidebarItem(
+                  icon: Icons.dashboard,
+                  title: "Calendar & Dashboard",
+                  isSelected: _currentView == 'dashboard',
+                  onTap: () {
+                    setState(() {
+                      _currentView = 'dashboard';
+                    });
+                    if (isDrawer) Navigator.pop(context);
+                  },
+                ),
+                const SizedBox(height: 16),
+
+                // Channels Section Header
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        "CHANNELS",
+                        style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 1.5),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.add_circle_outline, color: Colors.white60, size: 18),
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(),
+                        tooltip: "Create Channel",
+                        onPressed: () {
+                          if (isDrawer) Navigator.pop(context);
+                          _showCreateChannelDialog(auth);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+
+                // Channels List
+                auth.isMockMode
+                    ? _buildMockRoomsList(context, webrtc, isDrawer)
+                    : _buildLiveRoomsList(context, webrtc, isDrawer),
+                const SizedBox(height: 16),
+
+                // Direct Messages Section Header
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        "DIRECT MESSAGES",
+                        style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 1.5),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.add_circle_outline, color: Colors.white60, size: 18),
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(),
+                        tooltip: "New Direct Message",
+                        onPressed: () {
+                          if (isDrawer) Navigator.pop(context);
+                          _showNewDMDialog(auth);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+
+                // DMs List
+                auth.isMockMode
+                    ? _buildMockDMsList(auth, webrtc, isDrawer)
+                    : _buildLiveDMsList(auth, webrtc, isDrawer),
+              ],
+            ),
+          ),
+
+          // User Profile Card at Bottom
+          if (auth.currentUser != null)
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: const BoxDecoration(
+                color: Color(0xFF161522),
+                border: Border(top: BorderSide(color: Color(0xFF262438), width: 1.5)),
+              ),
+              child: Row(
+                children: [
+                  CircleAvatar(
+                    backgroundColor: const Color(0xFF8B5CF6),
+                    radius: 18,
+                    child: Text(
+                      auth.currentUser!.displayName.isNotEmpty
+                          ? auth.currentUser!.displayName.substring(0, 1).toUpperCase()
+                          : "?",
+                      style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          auth.currentUser!.displayName,
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        const SizedBox(height: 2),
+                        const Text(
+                          "Online",
+                          style: TextStyle(color: Color(0xFF10B981), fontSize: 10, fontWeight: FontWeight.w600),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.logout, color: Colors.white54, size: 18),
+                    tooltip: "Logout",
+                    onPressed: () async {
+                      if (isDrawer) Navigator.pop(context);
+                      _roomSubscription?.cancel();
+                      await webrtc.leave();
+                      await auth.signOut();
+                    },
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSidebarItem({
+    required IconData icon,
+    required String title,
+    required bool isSelected,
+    required VoidCallback onTap,
+    Widget? trailing,
+  }) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+      decoration: BoxDecoration(
+        color: isSelected ? const Color(0xFF8B5CF6).withOpacity(0.12) : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: ListTile(
+        visualDensity: const VisualDensity(horizontal: 0, vertical: -3),
+        dense: true,
+        leading: Icon(
+          icon,
+          color: isSelected ? const Color(0xFF8B5CF6) : Colors.white60,
+          size: 18,
+        ),
+        title: Text(
+          title,
+          style: TextStyle(
+            color: isSelected ? Colors.white : Colors.white70,
+            fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+            fontSize: 13,
+          ),
+        ),
+        trailing: trailing,
+        onTap: onTap,
+      ),
+    );
+  }
+
+  Widget _buildMockRoomsList(BuildContext context, WebRTCService webrtc, bool isDrawer) {
+    if (_mockRooms.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+        child: Text("No channels", style: TextStyle(color: Colors.white24, fontSize: 12)),
+      );
+    }
+    return Column(
+      children: _mockRooms.map((room) => _buildRoomTile(room['roomId'], webrtc, isDrawer)).toList(),
+    );
+  }
+
+  Widget _buildLiveRoomsList(BuildContext context, WebRTCService webrtc, bool isDrawer) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: _roomsStream,
+      builder: (context, snap) {
+        if (!snap.hasData) {
+          return const Center(
+            child: Padding(
+              padding: EdgeInsets.all(16.0),
+              child: SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF8B5CF6)),
+              ),
+            ),
+          );
+        }
+
+        final docs = snap.data!.docs;
+        if (docs.isEmpty) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+            child: Text("No channels", style: TextStyle(color: Colors.white24, fontSize: 12)),
+          );
+        }
+
+        final rooms = docs.map((doc) {
+          final data = doc.data() as Map<String, dynamic>;
+          data['id'] = doc.id;
+          return data;
+        }).where((r) => (r['type'] ?? '') != 'dm').toList();
+
+        rooms.sort((a, b) {
+          final aTime = a['createdAt'] as Timestamp?;
+          final bTime = b['createdAt'] as Timestamp?;
+          if (aTime == null && bTime == null) return 0;
+          if (aTime == null) return 1;
+          if (bTime == null) return -1;
+          return bTime.compareTo(aTime);
+        });
+
+        return Column(
+          children: rooms.map((room) => _buildRoomTile(room['roomId'] ?? '', webrtc, isDrawer)).toList(),
+        );
+      },
+    );
+  }
+
+  Widget _buildRoomTile(String roomId, WebRTCService webrtc, bool isDrawer) {
+    final bool isViewing = _currentView == 'room' && _viewingRoomId == roomId;
+    final bool isConnected = webrtc.isJoined && webrtc.roomId == roomId;
+
+    Widget? pulsingDot;
+    if (isConnected) {
+      pulsingDot = AnimatedBuilder(
+        animation: _pulseController,
+        builder: (context, child) {
+          return Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: const Color(0xFF10B981).withOpacity(_pulseController.value * 0.5 + 0.5),
+            ),
+          );
+        },
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+      decoration: BoxDecoration(
+        color: isViewing
+            ? const Color(0xFF8B5CF6).withOpacity(0.12)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: ListTile(
+        visualDensity: const VisualDensity(horizontal: 0, vertical: -3),
+        dense: true,
+        leading: Text(
+          "#",
+          style: TextStyle(
+            color: isViewing ? const Color(0xFF8B5CF6) : Colors.white38,
+            fontWeight: FontWeight.bold,
+            fontSize: 16,
+          ),
+        ),
+        title: Text(
+          roomId,
+          style: TextStyle(
+            color: isViewing ? Colors.white : Colors.white70,
+            fontWeight: isViewing || isConnected ? FontWeight.bold : FontWeight.normal,
+            fontSize: 13,
+          ),
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: pulsingDot,
+        onTap: () {
+          setState(() {
+            _isViewingDM = false;
+            _dmPartnerName = null;
+          });
+          _selectRoom(roomId, Provider.of<AuthService>(context, listen: false));
+          if (isDrawer) Navigator.pop(context);
+        },
+      ),
+    );
+  }
+
+  Widget _buildMockDMsList(AuthService auth, WebRTCService webrtc, bool isDrawer) {
+    if (_mockDMs.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+        child: Text("No direct messages", style: TextStyle(color: Colors.white24, fontSize: 12)),
+      );
+    }
+    final myUid = auth.currentUser!.uid;
+    return Column(
+      children: _mockDMs.map((dm) {
+        final names = Map<String, dynamic>.from(dm['participantNames'] ?? {})..remove(myUid);
+        final partnerName = names.values.isNotEmpty ? names.values.first.toString() : 'Unknown';
+        return _buildDMTile(dm['roomId'] as String, partnerName, webrtc, isDrawer, auth);
+      }).toList(),
+    );
+  }
+
+  Widget _buildLiveDMsList(AuthService auth, WebRTCService webrtc, bool isDrawer) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: _roomsStream,
+      builder: (context, snap) {
+        if (!snap.hasData) {
+          return const Center(
+            child: Padding(
+              padding: EdgeInsets.all(8),
+              child: SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF8B5CF6))),
+            ),
+          );
+        }
+        final myUid = auth.currentUser!.uid;
+        final dms = snap.data!.docs
+            .map((doc) {
+              final data = doc.data() as Map<String, dynamic>;
+              data['id'] = doc.id;
+              return data;
+            })
+            .where((r) =>
+                r['type'] == 'dm' &&
+                ((r['allowedUserIds'] as List?)?.contains(myUid) ?? false))
+            .toList();
+
+        if (dms.isEmpty) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+            child: Text("No direct messages", style: TextStyle(color: Colors.white24, fontSize: 12)),
+          );
+        }
+        return Column(
+          children: dms.map((dm) {
+            final names = Map<String, dynamic>.from(dm['participantNames'] ?? {})..remove(myUid);
+            final partnerName = names.values.isNotEmpty ? names.values.first.toString() : 'Unknown';
+            return _buildDMTile(dm['roomId'] as String, partnerName, webrtc, isDrawer, auth);
+          }).toList(),
+        );
+      },
+    );
+  }
+
+  Widget _buildDMTile(String roomId, String partnerName, WebRTCService webrtc, bool isDrawer, AuthService auth) {
+    final bool isViewing = _currentView == 'room' && _viewingRoomId == roomId;
+    final bool isConnected = webrtc.isJoined && webrtc.roomId == roomId;
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+      decoration: BoxDecoration(
+        color: isViewing ? const Color(0xFF8B5CF6).withOpacity(0.12) : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: ListTile(
+        visualDensity: const VisualDensity(horizontal: 0, vertical: -3),
+        dense: true,
+        leading: CircleAvatar(
+          backgroundColor: isViewing ? const Color(0xFF8B5CF6) : const Color(0xFF262438),
+          radius: 13,
+          child: Text(
+            partnerName.isNotEmpty ? partnerName[0].toUpperCase() : '?',
+            style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+          ),
+        ),
+        title: Text(
+          partnerName,
+          style: TextStyle(
+            color: isViewing ? Colors.white : Colors.white70,
+            fontWeight: isViewing || isConnected ? FontWeight.bold : FontWeight.normal,
+            fontSize: 13,
+          ),
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: isConnected
+            ? AnimatedBuilder(
+                animation: _pulseController,
+                builder: (context, _) => Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: const Color(0xFF10B981).withOpacity(_pulseController.value * 0.5 + 0.5),
+                  ),
+                ),
+              )
+            : null,
+        onTap: () {
+          setState(() {
+            _isViewingDM = true;
+            _dmPartnerName = partnerName;
+          });
+          _selectRoom(roomId, auth);
+          if (isDrawer) Navigator.pop(context);
+        },
+      ),
+    );
+  }
+
+  Widget _buildActiveCallBanner(WebRTCService webrtc) {
+    return Container(
+      width: double.infinity,
+      color: const Color(0xFF10B981).withOpacity(0.15),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: const Color(0xFF10B981).withOpacity(0.3))),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Row(
+            children: [
+              AnimatedBuilder(
+                animation: _pulseController,
+                builder: (context, child) {
+                  return Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: const Color(0xFF10B981).withOpacity(_pulseController.value * 0.5 + 0.5),
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(width: 12),
+              Text(
+                "Active session in #${webrtc.roomId}",
+                style: const TextStyle(color: Color(0xFF34D399), fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+            ],
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF10B981),
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+            icon: const Icon(Icons.arrow_forward, size: 14),
+            label: const Text("Return to call", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+            onPressed: () {
+              setState(() {
+                _viewingRoomId = webrtc.roomId;
+                _currentView = 'room';
+              });
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMainContent(AuthService auth, WebRTCService webrtc) {
+    final double screenWidth = MediaQuery.of(context).size.width;
+    final bool isWide = screenWidth >= 950;
+
+    if (_currentView == 'dashboard') {
+      return Column(
+        children: [
+          if (webrtc.isJoined && webrtc.roomId != null)
+            _buildActiveCallBanner(webrtc),
+          Expanded(
+            child: _buildJoinRoomView(context, webrtc, auth),
+          ),
+        ],
+      );
+    }
+
+    // Viewing a specific room
+    if (_viewingRoomId == null) {
+      return const Center(
+        child: Text("Select or Create a Channel to get started.", style: TextStyle(color: Colors.white38)),
+      );
+    }
+
+    // If we are currently connected to the room we are viewing
+    if (webrtc.isJoined && webrtc.roomId == _viewingRoomId) {
       return _buildActiveRoomView(context, webrtc, auth);
     }
+
     if (_isWaitingForApproval) {
       return _buildLobbyWaitingView();
     }
-    return _buildJoinRoomView(context, webrtc, auth);
+
+    // Otherwise, show the channel's group chat view!
+    return _buildChannelChatView(context, auth, webrtc, isMobile: !isWide);
+  }
+
+  Widget _buildChannelChatView(BuildContext context, AuthService auth, WebRTCService webrtc, {required bool isMobile}) {
+    return Column(
+      children: [
+        // Channel Header Bar
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          decoration: const BoxDecoration(
+            color: Color(0xFF15141F),
+            border: Border(bottom: BorderSide(color: Color(0xFF262438), width: 1.5)),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              if (_isViewingDM)
+                CircleAvatar(
+                  backgroundColor: const Color(0xFF8B5CF6).withOpacity(0.25),
+                  radius: 18,
+                  child: Text(
+                    (_dmPartnerName ?? '?')[0].toUpperCase(),
+                    style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              if (_isViewingDM) const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _isViewingDM ? (_dmPartnerName ?? 'Direct Message') : "#$_viewingRoomId",
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _isViewingDM ? "Direct message" : "Text chat and shared class log history",
+                      style: const TextStyle(color: Colors.white38, fontSize: 11),
+                    ),
+                  ],
+                ),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF8B5CF6),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+                icon: const Icon(Icons.video_call, size: 18),
+                label: const Text("Join Call", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                onPressed: () => _showJoinSessionDialog(context, webrtc, auth),
+              ),
+            ],
+          ),
+        ),
+
+        // Chat Panel filling the rest of the screen
+        Expanded(
+          child: Container(
+            color: const Color(0xFF0F0E17),
+            child: _buildChatPanel(webrtc, auth, isMobile: true), // Force isMobile: true for full-width bubble sizes
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _showJoinSessionDialog(BuildContext context, WebRTCService webrtc, AuthService auth) async {
+    await showDialog(
+      context: context,
+      builder: (context) {
+        return ValueListenableBuilder<int>(
+          valueListenable: _dialogRebuildNotifier,
+          builder: (context, _, __) {
+            return AlertDialog(
+              backgroundColor: const Color(0xFF15141F),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+              contentPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+              content: SizedBox(
+                width: 440,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text(
+                            "Video Call Settings",
+                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 18),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close, color: Colors.white54, size: 20),
+                            onPressed: () => Navigator.pop(context),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      _buildJoinRoomForm(context, webrtc, auth, isMobile: true, isDialog: true),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
   // Lobby Waiting Screen
@@ -509,135 +1973,184 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   Widget _buildActiveRoomView(BuildContext context, WebRTCService service, AuthService auth) {
     final bool isHost = _firestoreRoomData != null && _firestoreRoomData!['hostId'] == auth.currentUser?.uid;
     final pendingRequests = List<dynamic>.from(_firestoreRoomData?['pendingRequests'] ?? []);
+    final bool isMobile = MediaQuery.of(context).size.width < 700;
+
+    Widget mainCallContent = Column(
+      children: [
+        // Mobile Banner for pending requests
+        if (isMobile && isHost && pendingRequests.isNotEmpty)
+          Container(
+            width: double.infinity,
+            color: const Color(0xFF8B5CF6).withOpacity(0.95),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Expanded(
+                  child: Text(
+                    "${pendingRequests.length} user(s) waiting in lobby",
+                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => _showMobileLobbyBottomSheet(context, pendingRequests),
+                  style: TextButton.styleFrom(
+                    backgroundColor: Colors.white24,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                  ),
+                  child: const Text("Review", style: TextStyle(color: Colors.white, fontSize: 12)),
+                ),
+              ],
+            ),
+          ),
+
+        // Top session details
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          decoration: const BoxDecoration(
+            color: Color(0xFF15141F),
+            border: Border(bottom: BorderSide(color: Color(0xFF262438), width: 1)),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  AnimatedBuilder(
+                    animation: _pulseController,
+                    builder: (context, child) {
+                      return Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: const Color(0xFF10B981).withOpacity(_pulseController.value * 0.5 + 0.5),
+                        ),
+                      );
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    "Room: ${service.roomId} (${service.callType?.toUpperCase()})",
+                    style: const TextStyle(color: Colors.white70, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(width: 6),
+                  IconButton(
+                    icon: const Icon(Icons.copy, size: 14, color: Colors.white54),
+                    tooltip: "Copy Invite Link",
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: () => _copyInviteLink(service.roomId ?? ''),
+                  ),
+                ],
+              ),
+              if (service.callType == 'sfu' && _secondsRemaining > 0)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEF4444).withOpacity(0.15),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: const Color(0xFFEF4444).withOpacity(0.3)),
+                  ),
+                  child: Text(
+                    "Time Remaining: ${_formatDuration(_secondsRemaining)}",
+                    style: const TextStyle(color: Color(0xFFFCA5A5), fontSize: 11, fontWeight: FontWeight.bold),
+                  ),
+                ),
+            ],
+          ),
+        ),
+
+        // Render Grid of Participant Videos or Pinned View
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.all(16.0),
+            child: () {
+              final remoteParticipants = service.remoteParticipants;
+              // Auto-focus first guest if layout hasn't been set yet
+              if (_pinnedParticipantId == null && remoteParticipants.isNotEmpty) {
+                _pinnedParticipantId = remoteParticipants.first.userId;
+              }
+
+              final bool isPinnedLayout = _pinnedParticipantId != null &&
+                  _pinnedParticipantId != 'grid' &&
+                  remoteParticipants.isNotEmpty;
+
+              if (!isPinnedLayout) {
+                return LayoutBuilder(
+                  builder: (context, constraints) {
+                    final bool isCompact = constraints.maxWidth < 600;
+                    final double maxCrossAxisExtent = isCompact ? 180.0 : 320.0;
+                    final double childAspectRatio = isCompact ? 0.95 : 1.2;
+
+                    return GridView.builder(
+                      itemCount: service.remoteParticipants.length + 1, // +1 for local
+                      gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: maxCrossAxisExtent,
+                        crossAxisSpacing: isCompact ? 10 : 16,
+                        mainAxisSpacing: isCompact ? 10 : 16,
+                        childAspectRatio: childAspectRatio,
+                      ),
+                      itemBuilder: (context, index) {
+                        if (index == 0) {
+                          return _buildLocalParticipantVideo(service, isSmall: isCompact);
+                        }
+                        final p = service.remoteParticipants[index - 1];
+                        return _buildRemoteParticipantVideo(service, p, isSmall: isCompact);
+                      },
+                    );
+                  },
+                );
+              } else {
+                return Column(
+                  children: [
+                    // Pinned large video
+                    Expanded(
+                      flex: 5,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: const Color(0xFF262438), width: 1.5),
+                        ),
+                        child: _buildPinnedVideo(service),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    // Horizontal non-pinned row
+                    SizedBox(
+                      height: 120,
+                      child: ListView(
+                        scrollDirection: Axis.horizontal,
+                        children: _buildNonPinnedVideos(service),
+                      ),
+                    ),
+                  ],
+                );
+              }
+            }(),
+          ),
+        ),
+
+        // Control Panel
+        _buildCallControls(service, auth),
+      ],
+    );
+
+    final bool showLobby = isHost && pendingRequests.isNotEmpty;
+    final bool showRightDrawer = !isMobile && (_isChatOpen || showLobby);
 
     return Row(
       children: [
         // Left Side: Main Call Views
         Expanded(
           flex: 3,
-          child: Column(
-            children: [
-              // Top session details
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                decoration: const BoxDecoration(
-                  color: Color(0xFF15141F),
-                  border: Border(bottom: BorderSide(color: Color(0xFF262438), width: 1)),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      children: [
-                        AnimatedBuilder(
-                          animation: _pulseController,
-                          builder: (context, child) {
-                            return Container(
-                              width: 10,
-                              height: 10,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: const Color(0xFF10B981).withOpacity(_pulseController.value * 0.5 + 0.5),
-                              ),
-                            );
-                          },
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          "Room: ${service.roomId} (${service.callType?.toUpperCase()})",
-                          style: const TextStyle(color: Colors.white70, fontWeight: FontWeight.w600),
-                        ),
-                      ],
-                    ),
-                    if (service.callType == 'sfu' && _secondsRemaining > 0)
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFEF4444).withOpacity(0.15),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: const Color(0xFFEF4444).withOpacity(0.3)),
-                        ),
-                        child: Text(
-                          "Time Remaining: ${_formatDuration(_secondsRemaining)}",
-                          style: const TextStyle(color: Color(0xFFFCA5A5), fontSize: 11, fontWeight: FontWeight.bold),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-
-              // Render Grid of Participant Videos or Pinned View
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: () {
-                    final remoteParticipants = service.remoteParticipants;
-                    // Auto-focus first guest if layout hasn't been set yet
-                    if (_pinnedParticipantId == null && remoteParticipants.isNotEmpty) {
-                      _pinnedParticipantId = remoteParticipants.first.userId;
-                    }
-
-                    final bool isPinnedLayout = _pinnedParticipantId != null &&
-                        _pinnedParticipantId != 'grid' &&
-                        remoteParticipants.isNotEmpty;
-
-                    if (!isPinnedLayout) {
-                      return GridView.builder(
-                        itemCount: service.remoteParticipants.length + 1, // +1 for local
-                        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                          maxCrossAxisExtent: 320,
-                          crossAxisSpacing: 16,
-                          mainAxisSpacing: 16,
-                          childAspectRatio: 1.2,
-                        ),
-                        itemBuilder: (context, index) {
-                          if (index == 0) {
-                            return _buildLocalParticipantVideo(service, isSmall: false);
-                          }
-                          final p = service.remoteParticipants[index - 1];
-                          return _buildRemoteParticipantVideo(service, p, isSmall: false);
-                        },
-                      );
-                    } else {
-                      return Column(
-                        children: [
-                          // Pinned large video
-                          Expanded(
-                            flex: 5,
-                            child: Container(
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(16),
-                                border: Border.all(color: const Color(0xFF262438), width: 1.5),
-                              ),
-                              child: _buildPinnedVideo(service),
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                          // Horizontal non-pinned row
-                          SizedBox(
-                            height: 120,
-                            child: ListView(
-                              scrollDirection: Axis.horizontal,
-                              children: _buildNonPinnedVideos(service),
-                            ),
-                          ),
-                        ],
-                      );
-                    }
-                  }(),
-                ),
-              ),
-
-              // Control Panel
-              _buildCallControls(service),
-            ],
-          ),
+          child: mainCallContent,
         ),
 
-        // Right Side: Host Lobby Drawer (visible only to Host when pending requests exist)
-        if (isHost && pendingRequests.isNotEmpty)
+        // Right Side: Unified Drawer (Chat and/or Lobby)
+        if (showRightDrawer)
           Container(
-            width: 280,
+            width: 320,
             decoration: const BoxDecoration(
               color: Color(0xFF15141F),
               border: Border(left: BorderSide(color: Color(0xFF262438), width: 1)),
@@ -645,50 +2158,214 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Padding(
-                  padding: EdgeInsets.all(16.0),
-                  child: Text(
-                    "Waiting Lobby",
-                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
-                  ),
-                ),
-                const Divider(color: Color(0xFF262438)),
-                Expanded(
-                  child: ListView.builder(
-                    itemCount: pendingRequests.length,
-                    itemBuilder: (context, index) {
-                      final req = pendingRequests[index];
-                      final uid = req['uid'];
-                      final name = req['displayName'];
-                      final email = req['email'];
-
-                      return Material(
-                        color: Colors.transparent,
-                        child: ListTile(
-                          title: Text(name, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
-                          subtitle: Text(email, style: const TextStyle(color: Colors.white54, fontSize: 11)),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                icon: const Icon(Icons.check_circle, color: Color(0xFF10B981)),
-                                onPressed: () => _acceptParticipant(uid, name, email),
+                if (_isChatOpen && showLobby)
+                  // Render Tab Headers
+                  Container(
+                    color: const Color(0xFF1E1C2F),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: InkWell(
+                            onTap: () {
+                              setState(() {
+                                _rightPanelTabIndex = 0;
+                              });
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(vertical: 16),
+                              decoration: BoxDecoration(
+                                border: Border(
+                                  bottom: BorderSide(
+                                    color: _rightPanelTabIndex == 0
+                                        ? const Color(0xFF8B5CF6)
+                                        : Colors.transparent,
+                                    width: 3,
+                                  ),
+                                ),
                               ),
-                              IconButton(
-                                icon: const Icon(Icons.cancel, color: Color(0xFFEF4444)),
-                                onPressed: () => _denyParticipant(uid, name, email),
+                              child: const Center(
+                                child: Text(
+                                  "Chat",
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 14,
+                                  ),
+                                ),
                               ),
-                            ],
+                            ),
                           ),
                         ),
-                      );
-                    },
+                        Expanded(
+                          child: InkWell(
+                            onTap: () {
+                              setState(() {
+                                _rightPanelTabIndex = 1;
+                              });
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(vertical: 16),
+                              decoration: BoxDecoration(
+                                border: Border(
+                                  bottom: BorderSide(
+                                    color: _rightPanelTabIndex == 1
+                                        ? const Color(0xFF8B5CF6)
+                                        : Colors.transparent,
+                                    width: 3,
+                                  ),
+                                ),
+                              ),
+                              child: Center(
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    const Text(
+                                      "Lobby",
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 14,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFEF4444),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Text(
+                                        "${pendingRequests.length}",
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                else
+                  // Single header
+                  Padding(
+                    padding: const EdgeInsets.all(16.0),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          _isChatOpen ? "Room Chat" : "Waiting Lobby",
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 16,
+                          ),
+                        ),
+                        if (_isChatOpen)
+                          IconButton(
+                            icon: const Icon(Icons.close, color: Colors.white54, size: 20),
+                            onPressed: () {
+                              setState(() {
+                                _isChatOpen = false;
+                              });
+                            },
+                          ),
+                      ],
+                    ),
                   ),
+                const Divider(color: Color(0xFF262438), height: 1),
+                
+                // Content
+                Expanded(
+                  child: () {
+                    if (_isChatOpen && showLobby) {
+                      return _rightPanelTabIndex == 0
+                          ? _buildChatPanel(service, auth, isMobile: false)
+                          : _buildLobbyDrawerContent(pendingRequests);
+                    } else if (_isChatOpen) {
+                      return _buildChatPanel(service, auth, isMobile: false);
+                    } else {
+                      return _buildLobbyDrawerContent(pendingRequests);
+                    }
+                  }(),
                 ),
               ],
             ),
-          )
+          ),
       ],
+    );
+  }
+
+  // Mobile Lobby Bottom Sheet
+  void _showMobileLobbyBottomSheet(BuildContext context, List<dynamic> pendingRequests) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF15141F),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.only(
+          topLeft: Radius.circular(20),
+          topRight: Radius.circular(20),
+        ),
+      ),
+      builder: (context) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(16.0),
+              child: Text(
+                "Waiting Lobby",
+                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+              ),
+            ),
+            const Divider(color: Color(0xFF262438)),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: pendingRequests.length,
+                itemBuilder: (context, index) {
+                  final req = pendingRequests[index];
+                  final uid = req['uid'];
+                  final name = req['displayName'];
+                  final email = req['email'];
+
+                  return ListTile(
+                    title: Text(name, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                    subtitle: Text(email, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          icon: const Icon(Icons.check_circle, color: Color(0xFF10B981)),
+                          onPressed: () {
+                            _acceptParticipant(uid, name, email);
+                            Navigator.of(context).pop();
+                          },
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.cancel, color: Color(0xFFEF4444)),
+                          onPressed: () {
+                            _denyParticipant(uid, name, email);
+                            Navigator.of(context).pop();
+                          },
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 20),
+          ],
+        );
+      },
     );
   }
 
@@ -705,7 +2382,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         child: Stack(
           children: [
             service.isCameraOn && service.localRenderer != null
-                ? RTCVideoView(service.localRenderer!, objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover)
+                ? RTCVideoView(service.localRenderer!, objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain)
                 : Container(
                     color: const Color(0xFF1A1829),
                     child: Center(
@@ -783,7 +2460,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         borderRadius: BorderRadius.circular(14),
         child: Stack(
           children: [
-            RTCVideoView(p.renderer, objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover),
+            RTCVideoView(p.renderer, objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain),
             
             // Info overlay with Volume Slider
             Positioned(
@@ -791,40 +2468,70 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               left: 0,
               right: 0,
               child: Container(
-                padding: EdgeInsets.symmetric(horizontal: isSmall ? 8 : 12, vertical: isSmall ? 4 : 8),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 color: Colors.black.withOpacity(0.6),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(
-                      child: Text(
-                        p.username,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: Colors.white, fontSize: isSmall ? 9 : 12, fontWeight: FontWeight.bold),
-                      ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            p.username,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: Colors.white, fontSize: isSmall ? 9 : 12, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        if (isSmall)
+                          Icon(p.volume == 0 ? Icons.volume_off : Icons.volume_up, color: Colors.white70, size: 12),
+                      ],
                     ),
                     if (!isSmall) ...[
+                      const SizedBox(height: 4),
                       Row(
                         children: [
-                          const Icon(Icons.volume_up, color: Colors.white70, size: 14),
-                          SizedBox(
-                            width: 80,
-                            height: 20,
-                            child: Slider(
-                              value: p.volume,
-                              min: 0.0,
-                              max: 1.0,
-                              activeColor: const Color(0xFF8B5CF6),
-                              onChanged: (val) {
-                                service.setParticipantVolume(p.userId, val);
-                              },
+                          Icon(
+                            p.volume == 0
+                                ? Icons.volume_off
+                                : (p.volume < 0.4
+                                    ? Icons.volume_mute
+                                    : (p.volume < 0.9 ? Icons.volume_down : Icons.volume_up)),
+                            color: const Color(0xFFC4B5FD),
+                            size: 14,
+                          ),
+                          Expanded(
+                            child: SizedBox(
+                              height: 20,
+                              child: SliderTheme(
+                                data: SliderTheme.of(context).copyWith(
+                                  trackHeight: 1.5,
+                                  thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4),
+                                  overlayShape: const RoundSliderOverlayShape(overlayRadius: 8),
+                                  activeTrackColor: const Color(0xFF8B5CF6),
+                                  inactiveTrackColor: Colors.white24,
+                                  thumbColor: const Color(0xFF8B5CF6),
+                                ),
+                                child: Slider(
+                                  value: p.volume,
+                                  min: 0.0,
+                                  max: 1.5, // Allow boosting volume
+                                  onChanged: (val) {
+                                    service.setParticipantVolume(p.userId, val);
+                                  },
+                                ),
+                              ),
                             ),
+                          ),
+                          Text(
+                            "${(p.volume * 100).toInt()}%",
+                            style: const TextStyle(color: Colors.white38, fontSize: 8),
                           ),
                         ],
                       ),
-                    ] else
-                      Icon(p.volume == 0 ? Icons.volume_off : Icons.volume_up, color: Colors.white70, size: 12),
+                    ],
                   ],
                 ),
               ),
@@ -927,9 +2634,160 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   }
 
   // Call dashboard controls
-  Widget _buildCallControls(WebRTCService service) {
+  Widget _buildCallControls(WebRTCService service, AuthService auth) {
+    final bool isMobile = MediaQuery.of(context).size.width < 700;
+
+    Widget dropdown = service.audioDevices.isNotEmpty
+        ? Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF262438),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                dropdownColor: const Color(0xFF1E1C2E),
+                value: service.selectedAudioInputId,
+                icon: const Icon(Icons.keyboard_arrow_down, color: Colors.white70),
+                onChanged: (String? newId) {
+                  if (newId != null) {
+                    service.setAudioInputDevice(newId);
+                  }
+                },
+                items: service.audioDevices.map<DropdownMenuItem<String>>((device) {
+                  return DropdownMenuItem<String>(
+                    value: device.deviceId,
+                    child: Text(
+                      device.label.isNotEmpty
+                          ? device.label
+                          : "Audio Channel ${device.deviceId.length > 4 ? device.deviceId.substring(0, 4) : device.deviceId}",
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ),
+          )
+        : const SizedBox.shrink();
+
+    Widget buttons = Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Noise Suppression Toggle Button
+        IconButton(
+          iconSize: isMobile ? 28 : 32,
+          icon: Container(
+            padding: EdgeInsets.all(isMobile ? 10 : 12),
+            decoration: BoxDecoration(
+              color: service.noiseSuppressionEnabled ? const Color(0xFF8B5CF6) : const Color(0xFF262438),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              service.noiseSuppressionEnabled ? Icons.hearing : Icons.hearing_disabled,
+              color: Colors.white,
+              size: isMobile ? 18 : 22,
+            ),
+          ),
+          tooltip: "Noise Suppression",
+          onPressed: () => service.toggleNoiseSuppression(),
+        ),
+        SizedBox(width: isMobile ? 8 : 12),
+
+        // Mute Button
+        IconButton(
+          iconSize: isMobile ? 28 : 32,
+          icon: Container(
+            padding: EdgeInsets.all(isMobile ? 10 : 12),
+            decoration: BoxDecoration(
+              color: service.isMuted ? const Color(0xFFEF4444) : const Color(0xFF262438),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              service.isMuted ? Icons.mic_off : Icons.mic,
+              color: Colors.white,
+              size: isMobile ? 18 : 22,
+            ),
+          ),
+          tooltip: "Mute",
+          onPressed: () => service.toggleMute(),
+        ),
+        SizedBox(width: isMobile ? 8 : 12),
+
+        // Camera Toggle Button
+        IconButton(
+          iconSize: isMobile ? 28 : 32,
+          icon: Container(
+            padding: EdgeInsets.all(isMobile ? 10 : 12),
+            decoration: BoxDecoration(
+              color: !service.isCameraOn ? const Color(0xFFEF4444) : const Color(0xFF262438),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              service.isCameraOn ? Icons.videocam : Icons.videocam_off,
+              color: Colors.white,
+              size: isMobile ? 18 : 22,
+            ),
+          ),
+          tooltip: "Camera",
+          onPressed: () => service.toggleCamera(),
+        ),
+        SizedBox(width: isMobile ? 8 : 12),
+
+        // Chat Toggle Button
+        IconButton(
+          iconSize: isMobile ? 28 : 32,
+          icon: Container(
+            padding: EdgeInsets.all(isMobile ? 10 : 12),
+            decoration: BoxDecoration(
+              color: _isChatOpen ? const Color(0xFF8B5CF6) : const Color(0xFF262438),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.chat,
+              color: Colors.white,
+              size: isMobile ? 18 : 22,
+            ),
+          ),
+          tooltip: "Chat",
+          onPressed: () {
+            if (isMobile) {
+              _isChatOpen = true;
+              _showMobileChatBottomSheet(context, service, auth);
+            } else {
+              setState(() {
+                _isChatOpen = !_isChatOpen;
+              });
+              if (_isChatOpen) {
+                _scrollToBottom();
+              }
+            }
+          },
+        ),
+        SizedBox(width: isMobile ? 16 : 20),
+
+        // Leave Call Button
+        IconButton(
+          iconSize: isMobile ? 28 : 32,
+          icon: Container(
+            padding: EdgeInsets.all(isMobile ? 10 : 12),
+            decoration: const BoxDecoration(
+              color: Color(0xFFEF4444),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(Icons.call_end, color: Colors.white, size: isMobile ? 18 : 22),
+          ),
+          tooltip: "Disconnect",
+          onPressed: () {
+            _roomSubscription?.cancel();
+            service.leave();
+          },
+        ),
+      ],
+    );
+
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+      padding: EdgeInsets.symmetric(horizontal: 24, vertical: isMobile ? 12 : 20),
       decoration: const BoxDecoration(
         color: Color(0xFF15141F),
         borderRadius: BorderRadius.only(
@@ -937,334 +2795,1140 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           topRight: Radius.circular(24),
         ),
       ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          // Audio Device Selector Dropdown
-          if (service.audioDevices.isNotEmpty)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              decoration: BoxDecoration(
-                color: const Color(0xFF262438),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: DropdownButtonHideUnderline(
-                child: DropdownButton<String>(
-                  dropdownColor: const Color(0xFF1E1C2E),
-                  value: service.selectedAudioInputId,
-                  icon: const Icon(Icons.keyboard_arrow_down, color: Colors.white70),
-                  onChanged: (String? newId) {
-                    if (newId != null) {
-                      service.setAudioInputDevice(newId);
-                    }
-                  },
-                  items: service.audioDevices.map<DropdownMenuItem<String>>((device) {
-                    return DropdownMenuItem<String>(
-                      value: device.deviceId,
-                      child: Text(
-                        device.label.isNotEmpty
-                            ? device.label
-                            : "Audio Channel ${device.deviceId.length > 4 ? device.deviceId.substring(0, 4) : device.deviceId}",
-                        style: const TextStyle(color: Colors.white, fontSize: 12),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ),
+      child: isMobile
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (service.audioDevices.isNotEmpty) ...[
+                  dropdown,
+                  const SizedBox(height: 12),
+                ],
+                buttons,
+              ],
+            )
+          : Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (service.audioDevices.isNotEmpty) ...[
+                  dropdown,
+                  const SizedBox(width: 20),
+                ],
+                buttons,
+              ],
             ),
-          const SizedBox(width: 20),
-
-          // Mute Button
-          IconButton(
-            iconSize: 32,
-            icon: Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: service.isMuted ? const Color(0xFFEF4444) : const Color(0xFF262438),
-                shape: BoxShape.circle,
-              ),
-              child: Icon(
-                service.isMuted ? Icons.mic_off : Icons.mic,
-                color: Colors.white,
-              ),
-            ),
-            onPressed: () => service.toggleMute(),
-          ),
-          const SizedBox(width: 12),
-
-          // Camera Toggle Button
-          IconButton(
-            iconSize: 32,
-            icon: Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: !service.isCameraOn ? const Color(0xFFEF4444) : const Color(0xFF262438),
-                shape: BoxShape.circle,
-              ),
-              child: Icon(
-                service.isCameraOn ? Icons.videocam : Icons.videocam_off,
-                color: Colors.white,
-              ),
-            ),
-            onPressed: () => service.toggleCamera(),
-          ),
-          const SizedBox(width: 20),
-
-          // Leave Call Button
-          IconButton(
-            iconSize: 32,
-            icon: Container(
-              padding: const EdgeInsets.all(12),
-              decoration: const BoxDecoration(
-                color: Color(0xFFEF4444),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(Icons.call_end, color: Colors.white),
-            ),
-            onPressed: () {
-              _roomSubscription?.cancel();
-              service.leave();
-            },
-          ),
-        ],
-      ),
     );
   }
 
   // Pre-join form screen
   Widget _buildJoinRoomView(BuildContext context, WebRTCService webrtcService, AuthService authService) {
-    return Center(
-      child: SingleChildScrollView(
-        child: Padding(
+    final double screenWidth = MediaQuery.of(context).size.width;
+    final bool isWide = screenWidth >= 950;
+    final bool isMobile = screenWidth < 600;
+
+    if (isWide) {
+      return Center(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24.0),
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 440),
-            padding: const EdgeInsets.all(32),
-            decoration: BoxDecoration(
-              color: const Color(0xFF15141F),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(color: const Color(0xFF262438), width: 1.5),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withOpacity(0.4),
-                  blurRadius: 24,
-                  offset: const Offset(0, 12),
-                )
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // Error state indicator
-                if (_isRejected)
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 20),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFEF4444).withOpacity(0.15),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: const Color(0xFFEF4444).withOpacity(0.4)),
-                    ),
-                    child: const Text(
-                      "Your request to join this session was denied by the host.",
-                      style: TextStyle(color: Color(0xFFFCA5A5), fontSize: 13),
-                    ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Expanded(
+                flex: 5,
+                child: _buildMeetingsDashboard(context, authService),
+              ),
+              const SizedBox(width: 32),
+              Expanded(
+                flex: 5,
+                child: _buildJoinRoomForm(context, webrtcService, authService, isMobile: false),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      return Center(
+        child: SingleChildScrollView(
+          padding: EdgeInsets.all(isMobile ? 12.0 : 24.0),
+          child: Column(
+            children: [
+              _buildMeetingsDashboard(context, authService),
+              const SizedBox(height: 24),
+              _buildJoinRoomForm(context, webrtcService, authService, isMobile: true),
+            ],
+          ),
+        ),
+      );
+    }
+  }
+
+  Widget _buildMeetingsDashboard(BuildContext context, AuthService auth) {
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 480),
+      padding: const EdgeInsets.all(24),
+      decoration: BoxDecoration(
+        color: const Color(0xFF15141F),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: const Color(0xFF262438), width: 1.5),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.4),
+            blurRadius: 24,
+            offset: const Offset(0, 12),
+          )
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                "Scheduled Meetings",
+                style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 20),
+              ),
+              IconButton(
+                icon: const Icon(Icons.add_circle, color: Color(0xFF8B5CF6), size: 28),
+                tooltip: "Schedule New Meeting",
+                onPressed: () => _showScheduleMeetingDialog(auth),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            "Schedule sessions and auto-configure pre-join options",
+            style: TextStyle(color: Colors.white60, fontSize: 12),
+          ),
+          const SizedBox(height: 16),
+          
+          Row(
+            children: [
+              TextButton.icon(
+                icon: Icon(Icons.list, color: !_showCalendarView ? const Color(0xFF8B5CF6) : Colors.white60, size: 16),
+                label: Text("List", style: TextStyle(color: !_showCalendarView ? Colors.white : Colors.white60, fontWeight: FontWeight.bold, fontSize: 13)),
+                onPressed: () {
+                  setState(() {
+                    _showCalendarView = false;
+                  });
+                },
+              ),
+              const SizedBox(width: 8),
+              TextButton.icon(
+                icon: Icon(Icons.calendar_month, color: _showCalendarView ? const Color(0xFF8B5CF6) : Colors.white60, size: 16),
+                label: Text("Calendar", style: TextStyle(color: _showCalendarView ? Colors.white : Colors.white60, fontWeight: FontWeight.bold, fontSize: 13)),
+                onPressed: () {
+                  setState(() {
+                    _showCalendarView = true;
+                  });
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          
+          if (_showCalendarView)
+            _buildCalendarGridView(context, auth)
+          else ...[
+            if (_scheduledMeetings.isEmpty)
+              Container(
+                padding: const EdgeInsets.all(32),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1E1C2E),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: const Center(
+                  child: Text(
+                    "No upcoming meetings. Use the '+' button to schedule one.",
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white38, fontSize: 13),
                   ),
-
-                const Text(
-                  "Join Session",
-                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 24),
                 ),
-                const SizedBox(height: 6),
-                const Text(
-                  "Configure call parameters, invitation list, and connect",
-                  style: TextStyle(color: Colors.white60, fontSize: 13),
-                ),
-                const SizedBox(height: 24),
+              )
+            else
+              ListView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: _scheduledMeetings.length,
+                itemBuilder: (context, index) {
+                  final meeting = _scheduledMeetings[index];
+                  final roomId = meeting['roomId'] ?? '';
+                  final hostName = meeting['hostName'] ?? 'Unknown Host';
+                  final invitees = List<String>.from(meeting['invitees'] ?? []);
+                  final colorHex = meeting['color'] ?? '#8B5CF6';
+                  final categoryColor = Color(int.parse(colorHex.replaceAll('#', '0xFF')));
+                  
+                  final ts = meeting['scheduledTime'];
+                  DateTime dateTime;
+                  if (ts is Timestamp) {
+                    dateTime = ts.toDate();
+                  } else if (ts is DateTime) {
+                    dateTime = ts;
+                  } else {
+                    dateTime = DateTime.now();
+                  }
 
-                // Room Input
-                const Text("ROOM NAME / CALL ID", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 6),
-                TextField(
-                  controller: _roomController,
-                  style: const TextStyle(color: Colors.white),
-                  decoration: _inputDecoration(Icons.meeting_room),
-                ),
-                const SizedBox(height: 16),
+                  final formattedDate = "${dateTime.day.toString().padLeft(2, '0')}/${dateTime.month.toString().padLeft(2, '0')}/${dateTime.year} at ${dateTime.hour.toString().padLeft(2, '0')}:${dateTime.minute.toString().padLeft(2, '0')}";
 
-                // Username Input
-                const Text("DISPLAY NAME", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 6),
-                TextField(
-                  controller: _usernameController,
-                  style: const TextStyle(color: Colors.white),
-                  decoration: _inputDecoration(Icons.person),
-                ),
-                const SizedBox(height: 20),
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1E1C2E),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: categoryColor.withOpacity(0.4), width: 1.5),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                "Room: $roomId",
+                                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            Row(
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.share, color: Colors.white54, size: 18),
+                                  tooltip: "Export to Google Calendar",
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(),
+                                  onPressed: () => _exportToGoogleCalendar(meeting),
+                                ),
+                                const SizedBox(width: 12),
+                                InkWell(
+                                  onTap: () {
+                                    setState(() {
+                                      _roomController.text = roomId;
+                                      if (invitees.isNotEmpty) {
+                                        _invitesController.text = invitees.join(', ');
+                                      }
+                                    });
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(content: Text("Selected meeting room: $roomId")),
+                                    );
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                    decoration: BoxDecoration(
+                                      color: categoryColor,
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: const Text(
+                                      "USE CONFIG",
+                                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            const Icon(Icons.calendar_today, color: Colors.white38, size: 12),
+                            const SizedBox(width: 6),
+                            Text(
+                              formattedDate,
+                              style: const TextStyle(color: Colors.white70, fontSize: 12),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            const Icon(Icons.person, color: Colors.white38, size: 12),
+                            const SizedBox(width: 6),
+                            Text(
+                              "Host: $hostName",
+                              style: const TextStyle(color: Colors.white54, fontSize: 12),
+                            ),
+                          ],
+                        ),
+                        if (invitees.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Icon(Icons.group, color: Colors.white38, size: 12),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  "Invitees: ${invitees.join(', ')}",
+                                  style: const TextStyle(color: Colors.white38, fontSize: 11),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ],
+                    ),
+                  );
+                },
+              ),
+          ]
+        ],
+      ),
+    );
+  }
 
-                // Call Type Selector
-                const Text("CALL ROUTING TYPE", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 6),
-                Row(
+  Widget _buildCalendarGridView(BuildContext context, AuthService auth) {
+    final year = _calendarFocusedMonth.year;
+    final month = _calendarFocusedMonth.month;
+    final firstDayOfMonth = DateTime(year, month, 1);
+    final lastDayOfMonth = DateTime(year, month + 1, 0);
+    final daysInMonth = lastDayOfMonth.day;
+    
+    int startWeekdayOffset = firstDayOfMonth.weekday;
+    if (startWeekdayOffset == 7) {
+      startWeekdayOffset = 0; // Sunday is 0
+    }
+    
+    final totalCells = ((startWeekdayOffset + daysInMonth) / 7.0).ceil() * 7;
+    
+    final List<String> monthNames = [
+      "January", "February", "March", "April", "May", "June",
+      "July", "August", "September", "October", "November", "December"
+    ];
+    
+    final String monthName = monthNames[month - 1];
+    
+    return Column(
+      children: [
+        // Navigation Month Header
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            IconButton(
+              icon: const Icon(Icons.chevron_left, color: Colors.white70),
+              onPressed: () {
+                setState(() {
+                  _calendarFocusedMonth = DateTime(year, month - 1, 1);
+                });
+              },
+            ),
+            Text(
+              "$monthName $year",
+              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+            ),
+            IconButton(
+              icon: const Icon(Icons.chevron_right, color: Colors.white70),
+              onPressed: () {
+                setState(() {
+                  _calendarFocusedMonth = DateTime(year, month + 1, 1);
+                });
+              },
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        
+        // Weekdays Header Row
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceAround,
+          children: ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].map((day) {
+            return Expanded(
+              child: Center(
+                child: Text(
+                  day,
+                  style: const TextStyle(color: Colors.white38, fontSize: 11, fontWeight: FontWeight.bold),
+                ),
+              ),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 6),
+        
+        // Grid view for days
+        GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          itemCount: totalCells,
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 7,
+            mainAxisSpacing: 4,
+            crossAxisSpacing: 4,
+            childAspectRatio: 1.0,
+          ),
+          itemBuilder: (context, index) {
+            DateTime cellDate;
+            bool isCurrentMonth = true;
+            
+            if (index < startWeekdayOffset) {
+              final prevMonthLastDay = DateTime(year, month, 0).day;
+              final dayNum = prevMonthLastDay - startWeekdayOffset + index + 1;
+              cellDate = DateTime(year, month - 1, dayNum);
+              isCurrentMonth = false;
+            } else if (index >= startWeekdayOffset && index < startWeekdayOffset + daysInMonth) {
+              final dayNum = index - startWeekdayOffset + 1;
+              cellDate = DateTime(year, month, dayNum);
+            } else {
+              final dayNum = index - startWeekdayOffset - daysInMonth + 1;
+              cellDate = DateTime(year, month + 1, dayNum);
+              isCurrentMonth = false;
+            }
+            
+            final bool isSelected = _selectedCalendarDay.year == cellDate.year &&
+                _selectedCalendarDay.month == cellDate.month &&
+                _selectedCalendarDay.day == cellDate.day;
+                
+            final bool isToday = DateTime.now().year == cellDate.year &&
+                DateTime.now().month == cellDate.month &&
+                DateTime.now().day == cellDate.day;
+                
+            // Find meetings on this day
+            final dayMeetings = _scheduledMeetings.where((m) {
+              final ts = m['scheduledTime'];
+              DateTime mDate;
+              if (ts is Timestamp) {
+                mDate = ts.toDate();
+              } else if (ts is DateTime) {
+                mDate = ts;
+              } else {
+                return false;
+              }
+              return mDate.year == cellDate.year && mDate.month == cellDate.month && mDate.day == cellDate.day;
+            }).toList();
+            
+            return InkWell(
+              onTap: () {
+                setState(() {
+                  _selectedCalendarDay = cellDate;
+                });
+              },
+              child: Container(
+                decoration: BoxDecoration(
+                  color: isSelected
+                      ? const Color(0xFF8B5CF6).withOpacity(0.25)
+                      : isToday
+                          ? const Color(0xFF1E1C2E)
+                          : Colors.transparent,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: isSelected
+                        ? const Color(0xFF8B5CF6)
+                        : isToday
+                            ? const Color(0xFF8B5CF6).withOpacity(0.4)
+                            : Colors.transparent,
+                    width: 1.5,
+                  ),
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Expanded(
-                      child: _buildTypeRadioButton(
-                        title: "1:1 P2P",
-                        value: "p2p",
-                        groupValue: _selectedCallType,
-                        onChanged: (val) {
-                          setState(() {
-                            _selectedCallType = val!;
-                          });
-                        },
+                    Text(
+                      "${cellDate.day}",
+                      style: TextStyle(
+                        color: isCurrentMonth
+                            ? Colors.white
+                            : Colors.white24,
+                        fontWeight: isToday || isSelected ? FontWeight.bold : FontWeight.normal,
+                        fontSize: 13,
                       ),
                     ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: _buildTypeRadioButton(
-                        title: "Group SFU",
-                        value: "sfu",
-                        groupValue: _selectedCallType,
-                        onChanged: (val) {
+                    if (dayMeetings.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: dayMeetings.take(3).map((m) {
+                          final colorHex = m['color'] ?? '#8B5CF6';
+                          final dotColor = Color(int.parse(colorHex.replaceAll('#', '0xFF')));
+                          return Container(
+                            margin: const EdgeInsets.symmetric(horizontal: 1.5),
+                            width: 5,
+                            height: 5,
+                            decoration: BoxDecoration(
+                              color: dotColor,
+                              shape: BoxShape.circle,
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+        
+        const SizedBox(height: 16),
+        const Divider(color: Color(0xFF262438), height: 1),
+        const SizedBox(height: 16),
+        
+        // Selected Day Details Header
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              "Schedule on ${_selectedCalendarDay.day.toString().padLeft(2, '0')}/${_selectedCalendarDay.month.toString().padLeft(2, '0')}/${_selectedCalendarDay.year}",
+              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+            ),
+            InkWell(
+              onTap: () async {
+                // Open scheduling dialog with this date pre-selected
+                final roomIdController = TextEditingController(text: 'room-${Random().nextInt(900000) + 100000}');
+                final inviteesController = TextEditingController();
+                DateTime selectedDateTime = DateTime(
+                  _selectedCalendarDay.year,
+                  _selectedCalendarDay.month,
+                  _selectedCalendarDay.day,
+                  DateTime.now().hour,
+                  (DateTime.now().minute / 10).ceil() * 10,
+                );
+                String selectedColor = '#8B5CF6';
+
+                await showDialog(
+                  context: context,
+                  builder: (context) {
+                    return StatefulBuilder(
+                      builder: (context, setDialogState) {
+                        return AlertDialog(
+                          backgroundColor: const Color(0xFF15141F),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                          title: const Text("Schedule a Meeting", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          content: SingleChildScrollView(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text("ROOM ID", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+                                const SizedBox(height: 6),
+                                TextField(
+                                  controller: roomIdController,
+                                  style: const TextStyle(color: Colors.white),
+                                  decoration: _inputDecoration(Icons.meeting_room),
+                                ),
+                                const SizedBox(height: 16),
+                                const Text("INVITE EMAILS (COMMA-SEPARATED)", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+                                const SizedBox(height: 6),
+                                TextField(
+                                  controller: inviteesController,
+                                  style: const TextStyle(color: Colors.white),
+                                  decoration: _inputDecoration(Icons.mail_outline),
+                                ),
+                                const SizedBox(height: 16),
+                                const Text("DATE & TIME", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+                                const SizedBox(height: 8),
+                                InkWell(
+                                  onTap: () async {
+                                    final date = await showDatePicker(
+                                      context: context,
+                                      initialDate: selectedDateTime,
+                                      firstDate: DateTime.now(),
+                                      lastDate: DateTime.now().add(const Duration(days: 365)),
+                                    );
+                                    if (date != null) {
+                                      final time = await showTimePicker(
+                                        context: context,
+                                        initialTime: TimeOfDay.fromDateTime(selectedDateTime),
+                                      );
+                                      if (time != null) {
+                                        setDialogState(() {
+                                          selectedDateTime = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+                                        });
+                                      }
+                                    }
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF1E1C2E),
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Text(
+                                          "${selectedDateTime.day.toString().padLeft(2, '0')}/${selectedDateTime.month.toString().padLeft(2, '0')}/${selectedDateTime.year} at ${selectedDateTime.hour.toString().padLeft(2, '0')}:${selectedDateTime.minute.toString().padLeft(2, '0')}",
+                                          style: const TextStyle(color: Colors.white, fontSize: 13),
+                                        ),
+                                        const Icon(Icons.calendar_today, color: Color(0xFF8B5CF6), size: 18),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                                const Text("SELECT COLOR CATEGORY", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+                                const SizedBox(height: 8),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                                  children: [
+                                    '#8B5CF6', // Violet
+                                    '#10B981', // Emerald
+                                    '#F59E0B', // Amber
+                                    '#EF4444', // Crimson
+                                    '#6366F1', // Indigo
+                                  ].map((hexStr) {
+                                    final color = Color(int.parse(hexStr.replaceAll('#', '0xFF')));
+                                    final isSelected = selectedColor == hexStr;
+                                    return InkWell(
+                                      onTap: () {
+                                        setDialogState(() {
+                                          selectedColor = hexStr;
+                                        });
+                                      },
+                                      child: Container(
+                                        width: 32,
+                                        height: 32,
+                                        decoration: BoxDecoration(
+                                          color: color,
+                                          shape: BoxShape.circle,
+                                          border: Border.all(
+                                            color: isSelected ? Colors.white : Colors.transparent,
+                                            width: 2.5,
+                                          ),
+                                          boxShadow: isSelected
+                                              ? [
+                                                  BoxShadow(
+                                                    color: color.withOpacity(0.5),
+                                                    blurRadius: 8,
+                                                    spreadRadius: 2,
+                                                  )
+                                                ]
+                                              : null,
+                                        ),
+                                      ),
+                                    );
+                                  }).toList(),
+                                ),
+                              ],
+                            ),
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(context),
+                              child: const Text("CANCEL", style: TextStyle(color: Colors.white54)),
+                            ),
+                            ElevatedButton(
+                              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF8B5CF6)),
+                              onPressed: () async {
+                                final targetRoomId = roomIdController.text.trim();
+                                if (targetRoomId.isEmpty) return;
+
+                                final inviteesList = inviteesController.text
+                                    .split(',')
+                                    .map((e) => e.trim().toLowerCase())
+                                    .where((e) => e.isNotEmpty)
+                                    .toList();
+
+                                if (auth.isMockMode) {
+                                  setState(() {
+                                    _scheduledMeetings.add({
+                                      'id': DateTime.now().millisecondsSinceEpoch.toString(),
+                                      'roomId': targetRoomId,
+                                      'hostId': auth.currentUser!.uid,
+                                      'hostName': auth.currentUser!.displayName,
+                                      'scheduledTime': selectedDateTime,
+                                      'invitees': inviteesList,
+                                      'color': selectedColor,
+                                    });
+                                  });
+                                } else {
+                                  await FirebaseFirestore.instance.collection('meetings').add({
+                                    'roomId': targetRoomId,
+                                    'hostId': auth.currentUser!.uid,
+                                    'hostName': auth.currentUser!.displayName,
+                                    'scheduledTime': Timestamp.fromDate(selectedDateTime),
+                                    'invitees': inviteesList,
+                                    'color': selectedColor,
+                                    'createdAt': FieldValue.serverTimestamp(),
+                                  });
+                                }
+                                Navigator.pop(context);
+                              },
+                              child: const Text("SCHEDULE", style: TextStyle(color: Colors.white)),
+                            ),
+                          ],
+                        );
+                      },
+                    );
+                  },
+                );
+              },
+              child: Row(
+                children: [
+                  const Icon(Icons.add, color: Color(0xFF8B5CF6), size: 14),
+                  const SizedBox(width: 4),
+                  const Text(
+                    "ADD CLASS",
+                    style: TextStyle(color: Color(0xFF8B5CF6), fontSize: 10, fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        
+        _buildSelectedDayMeetingsList(auth),
+      ],
+    );
+  }
+
+  Widget _buildSelectedDayMeetingsList(AuthService auth) {
+    final dayMeetings = _scheduledMeetings.where((m) {
+      final ts = m['scheduledTime'];
+      DateTime mDate;
+      if (ts is Timestamp) {
+        mDate = ts.toDate();
+      } else if (ts is DateTime) {
+        mDate = ts;
+      } else {
+        return false;
+      }
+      return mDate.year == _selectedCalendarDay.year &&
+          mDate.month == _selectedCalendarDay.month &&
+          mDate.day == _selectedCalendarDay.day;
+    }).toList();
+
+    if (dayMeetings.isEmpty) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1E1C2E),
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: const Center(
+          child: Text(
+            "No classes scheduled for this day.",
+            style: TextStyle(color: Colors.white38, fontSize: 12),
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      children: dayMeetings.map((meeting) {
+        final roomId = meeting['roomId'] ?? '';
+        final hostName = meeting['hostName'] ?? 'Unknown Host';
+        final invitees = List<String>.from(meeting['invitees'] ?? []);
+        final colorHex = meeting['color'] ?? '#8B5CF6';
+        final categoryColor = Color(int.parse(colorHex.replaceAll('#', '0xFF')));
+        
+        final ts = meeting['scheduledTime'];
+        DateTime dateTime;
+        if (ts is Timestamp) {
+          dateTime = ts.toDate();
+        } else if (ts is DateTime) {
+          dateTime = ts;
+        } else {
+          dateTime = DateTime.now();
+        }
+
+        final formattedTime = "${dateTime.hour.toString().padLeft(2, '0')}:${dateTime.minute.toString().padLeft(2, '0')}";
+
+        return Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1E1C2E),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: categoryColor.withOpacity(0.4), width: 1.5),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Expanded(
+                    child: Text(
+                      "Room: $roomId",
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.share, color: Colors.white54, size: 18),
+                        tooltip: "Export to Google Calendar",
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(),
+                        onPressed: () => _exportToGoogleCalendar(meeting),
+                      ),
+                      const SizedBox(width: 12),
+                      InkWell(
+                        onTap: () {
                           setState(() {
-                            _selectedCallType = val!;
+                            _roomController.text = roomId;
+                            if (invitees.isNotEmpty) {
+                              _invitesController.text = invitees.join(', ');
+                            }
                           });
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text("Selected meeting room: $roomId")),
+                          );
                         },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: categoryColor,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: const Text(
+                            "USE CONFIG",
+                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 9),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  const Icon(Icons.access_time, color: Colors.white38, size: 12),
+                  const SizedBox(width: 6),
+                  Text(
+                    "Time: $formattedTime",
+                    style: const TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  const Icon(Icons.person, color: Colors.white38, size: 12),
+                  const SizedBox(width: 6),
+                  Text(
+                    "Host: $hostName",
+                    style: const TextStyle(color: Colors.white54, fontSize: 12),
+                  ),
+                ],
+              ),
+              if (invitees.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(Icons.group, color: Colors.white38, size: 12),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        "Invitees: ${invitees.join(', ')}",
+                        style: const TextStyle(color: Colors.white38, fontSize: 11),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 20),
+              ],
+            ],
+          ),
+        );
+      }).toList(),
+    );
+  }
 
-                // Config bounds visible if group SFU is active
-                if (_selectedCallType == 'sfu') ...[
-                  // Participant Cap & Duration limit indicator
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text("MAX PARTICIPANTS", style: TextStyle(color: Colors.white38, fontSize: 9, fontWeight: FontWeight.bold)),
-                            const SizedBox(height: 4),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF1E1C2E),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: DropdownButton<int>(
-                                dropdownColor: const Color(0xFF1E1C2E),
-                                value: _maxParticipants,
-                                items: [2, 3, 4, 5].map((val) {
-                                  return DropdownMenuItem<int>(
-                                    value: val,
-                                    child: Text("$val Users", style: const TextStyle(color: Colors.white, fontSize: 13)),
-                                  );
-                                }).toList(),
-                                onChanged: (newVal) {
-                                  if (newVal != null) {
-                                    setState(() {
-                                      _maxParticipants = newVal;
-                                    });
-                                  }
-                                },
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text("TIME LIMIT (FREE TIER)", style: TextStyle(color: Colors.white38, fontSize: 9, fontWeight: FontWeight.bold)),
-                            const SizedBox(height: 8),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFFEF4444).withOpacity(0.1),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: const Color(0xFFEF4444).withOpacity(0.3)),
-                              ),
-                              child: const Text(
-                                "40 Mins Cap",
-                                style: TextStyle(color: Color(0xFFFCA5A5), fontWeight: FontWeight.bold, fontSize: 12),
-                              ),
-                            ),
-                          ],
-                        ),
-                      )
-                    ],
+  Widget _buildJoinRoomForm(
+    BuildContext context,
+    WebRTCService webrtcService,
+    AuthService authService, {
+    required bool isMobile,
+    bool isDialog = false,
+  }) {
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 440),
+      padding: isDialog ? const EdgeInsets.all(8.0) : EdgeInsets.all(isMobile ? 16.0 : 32.0),
+      decoration: isDialog ? null : BoxDecoration(
+        color: const Color(0xFF15141F),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: const Color(0xFF262438), width: 1.5),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.4),
+            blurRadius: 24,
+            offset: const Offset(0, 12),
+          )
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Error state indicator
+          if (_isRejected)
+            Container(
+              margin: const EdgeInsets.only(bottom: 20),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFEF4444).withOpacity(0.15),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFEF4444).withOpacity(0.4)),
+              ),
+              child: const Text(
+                "Your request to join this session was denied by the host.",
+                style: TextStyle(color: Color(0xFFFCA5A5), fontSize: 13),
+              ),
+            ),
+
+          const Text(
+            "Join Session",
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 24),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            "Configure call parameters, invitation list, and connect",
+            style: TextStyle(color: Colors.white60, fontSize: 13),
+          ),
+          const SizedBox(height: 24),
+
+          // Room Input
+          const Text("ROOM NAME / CALL ID", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _roomController,
+            enabled: !isDialog,
+            style: const TextStyle(color: Colors.white),
+            decoration: _inputDecoration(
+              Icons.meeting_room,
+              suffixIcon: isDialog ? null : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.casino, color: Color(0xFF8B5CF6)),
+                    tooltip: "Generate Random Room ID",
+                    onPressed: _generateRandomRoomId,
                   ),
-                  const SizedBox(height: 20),
-                ],
-
-                // Invited Emails (for lobby approvals bypass)
-                if (!authService.isMockMode) ...[
-                  const Text("INVITE EMAILS (OPTIONAL, COMMA-SEPARATED)", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: _invitesController,
-                    style: const TextStyle(color: Colors.white),
-                    decoration: _inputDecoration(Icons.mail_outline),
+                  IconButton(
+                    icon: const Icon(Icons.copy, color: Color(0xFF8B5CF6)),
+                    tooltip: "Copy Invite Link",
+                    onPressed: () {
+                      final roomId = _roomController.text.trim();
+                      if (roomId.isNotEmpty) {
+                        _copyInviteLink(roomId);
+                      } else {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text("Please enter a room ID first")),
+                        );
+                      }
+                    },
                   ),
-                  const SizedBox(height: 20),
                 ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
 
-                // WS Url (Hidden inside settings expander for cleaner UX)
-                Material(
-                  color: Colors.transparent,
-                  child: ExpansionTile(
-                    title: const Text("Advanced Server Settings", style: TextStyle(color: Colors.white60, fontSize: 12)),
+          // Username Input
+          const Text("DISPLAY NAME", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _usernameController,
+            style: const TextStyle(color: Colors.white),
+            decoration: _inputDecoration(Icons.person),
+          ),
+          const SizedBox(height: 20),
+
+          // Call Type Selector
+          const Text("CALL ROUTING TYPE", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: _buildTypeRadioButton(
+                  title: "1:1 P2P",
+                  value: "p2p",
+                  groupValue: _selectedCallType,
+                  onChanged: (val) {
+                    setState(() {
+                      _selectedCallType = val!;
+                    });
+                  },
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _buildTypeRadioButton(
+                  title: "Group SFU",
+                  value: "sfu",
+                  groupValue: _selectedCallType,
+                  onChanged: (val) {
+                    setState(() {
+                      _selectedCallType = val!;
+                    });
+                  },
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+
+          // Config bounds visible if group SFU is active
+          if (_selectedCallType == 'sfu') ...[
+            // Participant Cap & Duration limit indicator
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Padding(
-                        padding: const EdgeInsets.only(top: 8, bottom: 16),
-                        child: TextField(
-                          controller: _wsUrlController,
-                          style: const TextStyle(color: Colors.white),
-                          decoration: _inputDecoration(Icons.settings_ethernet),
+                      const Text("MAX PARTICIPANTS", style: TextStyle(color: Colors.white38, fontSize: 9, fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 4),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1E1C2E),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: DropdownButton<int>(
+                          dropdownColor: const Color(0xFF1E1C2E),
+                          value: _maxParticipants,
+                          items: [2, 3, 4, 5].map((val) {
+                            return DropdownMenuItem<int>(
+                              value: val,
+                              child: Text("$val Users", style: const TextStyle(color: Colors.white, fontSize: 13)),
+                            );
+                          }).toList(),
+                          onChanged: (newVal) {
+                            if (newVal != null) {
+                              setState(() {
+                                _maxParticipants = newVal;
+                              });
+                            }
+                          },
                         ),
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(height: 24),
-
-                // Join Button
-                SizedBox(
-                  width: double.infinity,
-                  height: 52,
-                  child: ElevatedButton(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF8B5CF6),
-                      foregroundColor: Colors.white,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text("TIME LIMIT (FREE TIER)", style: TextStyle(color: Colors.white38, fontSize: 9, fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFEF4444).withOpacity(0.1),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0xFFEF4444).withOpacity(0.3)),
+                        ),
+                        child: const Text(
+                          "40 Mins Cap",
+                          style: TextStyle(color: Color(0xFFFCA5A5), fontWeight: FontWeight.bold, fontSize: 12),
+                        ),
                       ),
-                      elevation: 0,
-                    ),
-                    onPressed: _isConnecting
-                        ? null
-                        : () => _handleJoinCall(authService, webrtcService),
-                    child: _isConnecting
-                        ? const SizedBox(
-                            width: 24,
-                            height: 24,
-                            child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
-                          )
-                        : const Text(
-                            "CONNECT CALL",
-                            style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 1.2),
-                          ),
+                    ],
+                  ),
+                )
+              ],
+            ),
+            const SizedBox(height: 20),
+          ],
+
+          // Invite-Only Room Option
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    "INVITE-ONLY ROOM",
+                    style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold),
+                  ),
+                  SizedBox(height: 2),
+                  Text(
+                    "Only invited guests can join this session",
+                    style: TextStyle(color: Colors.white54, fontSize: 11),
+                  ),
+                ],
+              ),
+              Switch(
+                value: _inviteOnly,
+                activeColor: const Color(0xFF8B5CF6),
+                onChanged: (val) {
+                  setState(() {
+                    _inviteOnly = val;
+                  });
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+
+          // Invited Emails (for lobby approvals bypass)
+          if (!authService.isMockMode) ...[
+            const Text("INVITE EMAILS (OPTIONAL, COMMA-SEPARATED)", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 6),
+            TextField(
+              controller: _invitesController,
+              style: const TextStyle(color: Colors.white),
+              decoration: _inputDecoration(Icons.mail_outline),
+            ),
+            const SizedBox(height: 20),
+          ],
+
+          // WS Url (Hidden inside settings expander for cleaner UX)
+          Material(
+            color: Colors.transparent,
+            child: ExpansionTile(
+              title: const Text("Advanced Server Settings", style: TextStyle(color: Colors.white60, fontSize: 12)),
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 8, bottom: 16),
+                  child: TextField(
+                    controller: _wsUrlController,
+                    style: const TextStyle(color: Colors.white),
+                    decoration: _inputDecoration(Icons.settings_ethernet),
                   ),
                 ),
               ],
             ),
           ),
-        ),
+          const SizedBox(height: 24),
+
+          // Join Button
+          SizedBox(
+            width: double.infinity,
+            height: 52,
+            child: ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF8B5CF6),
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                elevation: 0,
+              ),
+              onPressed: _isConnecting
+                  ? null
+                  : () async {
+                      await _handleJoinCall(authService, webrtcService);
+                      if (isDialog && webrtcService.isJoined && mounted) {
+                        Navigator.pop(context);
+                      }
+                    },
+              child: _isConnecting
+                  ? const SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
+                    )
+                  : const Text(
+                      "CONNECT CALL",
+                      style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 1.2),
+                    ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1302,9 +3966,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     );
   }
 
-  InputDecoration _inputDecoration(IconData icon) {
+  InputDecoration _inputDecoration(IconData icon, {Widget? suffixIcon}) {
     return InputDecoration(
       prefixIcon: Icon(icon, color: const Color(0xFF8B5CF6).withOpacity(0.6)),
+      suffixIcon: suffixIcon,
       filled: true,
       fillColor: const Color(0xFF1E1C2E),
       border: OutlineInputBorder(
@@ -1317,5 +3982,722 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       ),
       contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 20),
     );
+  }
+
+  void _onJoinedRoom(String roomId, bool isMockMode) {
+    _joinTime = DateTime.now();
+    _liveMessages.clear();
+    _rightPanelTabIndex = 0;
+    if (!isMockMode) {
+      final showHistory = _firestoreRoomData?['showHistoryToGuests'] ?? true;
+      final isHost = _firestoreRoomData?['hostId'] == Provider.of<AuthService>(context, listen: false).currentUser?.uid;
+      _setupChatSubscription(roomId, isHost || showHistory);
+    } else {
+      final exists = _mockRooms.any((r) => r['roomId'] == roomId);
+      if (!exists) {
+        setState(() {
+          _mockRooms.insert(0, {
+            'roomId': roomId,
+            'name': roomId,
+            'hostId': Provider.of<AuthService>(context, listen: false).currentUser?.uid ?? 'mockHost',
+            'createdAt': Timestamp.now(),
+          });
+        });
+      }
+    }
+  }
+
+  void _setupChatSubscription(String roomId, bool showHistory) {
+    _chatSubscription?.cancel();
+    
+    var query = FirebaseFirestore.instance
+        .collection('rooms')
+        .doc(roomId)
+        .collection('messages');
+        
+    Query<Map<String, dynamic>> finalQuery;
+    if (showHistory) {
+      finalQuery = query.orderBy('timestamp', descending: false);
+    } else {
+      finalQuery = query
+          .where('timestamp', isGreaterThanOrEqualTo: _joinTime)
+          .orderBy('timestamp', descending: false);
+    }
+    
+    _chatSubscription = finalQuery.snapshots().listen((snap) {
+      if (mounted) {
+        setState(() {
+          _liveMessages = snap.docs.map((doc) {
+            final data = doc.data();
+            data['id'] = doc.id;
+            return data;
+          }).toList();
+        });
+        _scrollToBottom();
+      }
+    });
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_chatScrollController.hasClients) {
+        _chatScrollController.animateTo(
+          _chatScrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 300),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  Future<void> _sendChatMessage(WebRTCService webrtc, AuthService auth) async {
+    final text = _chatInputController.text.trim();
+    if (text.isEmpty) return;
+
+    _chatInputController.clear();
+
+    if (_editingMessage != null) {
+      final msgId = _editingMessage!['id'];
+      final replyToId = _editingMessage!['replyToId'];
+      final replyToSenderName = _editingMessage!['replyToSenderName'];
+      final replyToText = _editingMessage!['replyToText'];
+
+      setState(() {
+        _editingMessage = null;
+      });
+
+      if (auth.isMockMode) {
+        webrtc.editMockChatMessage(msgId, text);
+      } else {
+        final roomId = _viewingRoomId;
+        if (roomId == null) return;
+
+        final Map<String, dynamic> msgPayload = {
+          'text': text,
+          if (replyToId != null) 'replyToId': replyToId,
+          if (replyToSenderName != null) 'replyToSenderName': replyToSenderName,
+          if (replyToText != null) 'replyToText': replyToText,
+          'isEdited': true,
+        };
+
+        final String encryptedData = ChatEncryptor.encrypt(msgPayload, _roomSecretKey ?? '');
+
+        try {
+          await FirebaseFirestore.instance
+              .collection('rooms')
+              .doc(roomId)
+              .collection('messages')
+              .doc(msgId)
+              .update({
+            'encryptedData': encryptedData,
+          });
+        } catch (e) {
+          debugPrint("Error updating message: $e");
+        }
+      }
+      return;
+    }
+
+    String? replyToId;
+    String? replyToSenderName;
+    String? replyToText;
+
+    if (_replyingTo != null) {
+      replyToId = _replyingTo!['id'];
+      replyToSenderName = _replyingTo!['senderName'];
+      replyToText = _replyingTo!['text'];
+      setState(() {
+        _replyingTo = null;
+      });
+    }
+
+    if (auth.isMockMode) {
+      webrtc.sendMockChatMessage(
+        text,
+        replyToId: replyToId,
+        replyToSenderName: replyToSenderName,
+        replyToText: replyToText,
+      );
+      _scrollToBottom();
+    } else {
+      final roomId = _viewingRoomId;
+      if (roomId == null) return;
+
+      final Map<String, dynamic> msgPayload = {
+        'text': text,
+        if (replyToId != null) 'replyToId': replyToId,
+        if (replyToSenderName != null) 'replyToSenderName': replyToSenderName,
+        if (replyToText != null) 'replyToText': replyToText,
+      };
+
+      final String encryptedData = ChatEncryptor.encrypt(msgPayload, _roomSecretKey ?? '');
+
+      await FirebaseFirestore.instance
+          .collection('rooms')
+          .doc(roomId)
+          .collection('messages')
+          .add({
+        'senderId': auth.currentUser!.uid,
+        'senderName': auth.currentUser!.displayName,
+        'encryptedData': encryptedData,
+        'timestamp': FieldValue.serverTimestamp(),
+      });
+    }
+  }
+
+  Widget _buildLobbyDrawerContent(List<dynamic> pendingRequests) {
+    return ListView.builder(
+      itemCount: pendingRequests.length,
+      itemBuilder: (context, index) {
+        final req = pendingRequests[index];
+        final uid = req['uid'];
+        final name = req['displayName'];
+        final email = req['email'];
+
+        return Material(
+          color: Colors.transparent,
+          child: ListTile(
+            title: Text(name, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+            subtitle: Text(email, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.check_circle, color: Color(0xFF10B981)),
+                  onPressed: () => _acceptParticipant(uid, name, email),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.cancel, color: Color(0xFFEF4444)),
+                  onPressed: () => _denyParticipant(uid, name, email),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildChatPanel(WebRTCService webrtc, AuthService auth, {bool isMobile = false}) {
+    final bool isHost = _firestoreRoomData != null && _firestoreRoomData!['hostId'] == auth.currentUser?.uid;
+    final List<Map<String, dynamic>> messages = auth.isMockMode
+        ? webrtc.mockMessages.map((m) => {
+            'id': m.id,
+            'senderId': m.senderId,
+            'senderName': m.senderName,
+            'text': m.text,
+            'timestamp': m.timestamp,
+            'replyToId': m.replyToId,
+            'replyToSenderName': m.replyToSenderName,
+            'replyToText': m.replyToText,
+            'isEdited': m.isEdited,
+          }).toList()
+        : _liveMessages;
+
+    return Column(
+      children: [
+        // Host history visibility control
+        if (isHost && !auth.isMockMode)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            color: const Color(0xFF1E1C2F),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        "Guest Access Control",
+                        style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
+                      Text(
+                        "Share chat history with new guests",
+                        style: TextStyle(color: Colors.white54, fontSize: 10),
+                      ),
+                    ],
+                  ),
+                ),
+                Switch(
+                  value: _firestoreRoomData?['showHistoryToGuests'] ?? true,
+                  activeColor: const Color(0xFF8B5CF6),
+                  onChanged: (val) async {
+                    final roomId = webrtc.roomId;
+                    if (roomId != null) {
+                      await FirebaseFirestore.instance
+                          .collection('rooms')
+                          .doc(roomId)
+                          .update({'showHistoryToGuests': val});
+                    }
+                  },
+                ),
+              ],
+            ),
+          ),
+        
+        // Message list
+        Expanded(
+          child: messages.isEmpty
+              ? const Center(
+                  child: Text(
+                    "No messages in room yet",
+                    style: TextStyle(color: Colors.white38, fontSize: 12),
+                  ),
+                )
+              : ListView.builder(
+                  controller: _chatScrollController,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  itemCount: messages.length,
+                  itemBuilder: (context, index) {
+                    final msg = messages[index];
+                    final String messageId = msg['id'] ?? '';
+                    final String senderId = msg['senderId'] ?? '';
+                    final String senderName = msg['senderName'] ?? 'User';
+                    final String? encryptedData = msg['encryptedData'];
+                    final dynamic ts = msg['timestamp'];
+
+                    DateTime timestamp;
+                    if (ts is Timestamp) {
+                      timestamp = ts.toDate();
+                    } else if (ts is DateTime) {
+                      timestamp = ts;
+                    } else {
+                      timestamp = DateTime.now();
+                    }
+
+                    final String myId = auth.isMockMode ? (webrtc.myUserId ?? '') : (auth.currentUser?.uid ?? '');
+                    final bool isSelf = senderId == myId;
+
+                    String text = '';
+                    String? replyToId;
+                    String? replyToSenderName;
+                    String? replyToText;
+
+                    bool isEdited = false;
+                    if (auth.isMockMode) {
+                      text = msg['text'] ?? '';
+                      replyToId = msg['replyToId'];
+                      replyToSenderName = msg['replyToSenderName'];
+                      replyToText = msg['replyToText'];
+                      isEdited = msg['isEdited'] ?? false;
+                    } else {
+                      if (encryptedData != null) {
+                        final decrypted = ChatEncryptor.decrypt(encryptedData, _roomSecretKey ?? '');
+                        text = decrypted['text'] ?? '';
+                        replyToId = decrypted['replyToId'];
+                        replyToSenderName = decrypted['replyToSenderName'];
+                        replyToText = decrypted['replyToText'];
+                        isEdited = decrypted['isEdited'] ?? false;
+                      } else {
+                        text = msg['text'] ?? '';
+                        isEdited = msg['isEdited'] ?? false;
+                      }
+                    }
+
+                    final Widget bubble = Container(
+                      margin: const EdgeInsets.symmetric(vertical: 4),
+                      constraints: BoxConstraints(
+                        maxWidth: MediaQuery.of(context).size.width * (isMobile ? 0.75 : 0.22),
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: isSelf ? const Color(0xFF8B5CF6) : const Color(0xFF1E1C2E),
+                        borderRadius: BorderRadius.only(
+                          topLeft: const Radius.circular(12),
+                          topRight: const Radius.circular(12),
+                          bottomLeft: Radius.circular(isSelf ? 12 : 0),
+                          bottomRight: Radius.circular(isSelf ? 0 : 12),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (!isSelf)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 2),
+                              child: Text(
+                                senderName,
+                                style: const TextStyle(
+                                  color: Color(0xFFD53F8C),
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          if (replyToText != null)
+                            Container(
+                              margin: const EdgeInsets.only(bottom: 6),
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withOpacity(0.08),
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border(
+                                  left: BorderSide(
+                                    color: isSelf ? Colors.white70 : const Color(0xFF8B5CF6),
+                                    width: 3,
+                                  ),
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    replyToSenderName ?? 'User',
+                                    style: TextStyle(
+                                      color: isSelf ? Colors.white : const Color(0xFFD53F8C),
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    replyToText,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white70,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          Text(
+                            text,
+                            style: const TextStyle(color: Colors.white, fontSize: 13),
+                          ),
+                          const SizedBox(height: 2),
+                          Align(
+                            alignment: Alignment.bottomRight,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (isEdited)
+                                  const Padding(
+                                    padding: EdgeInsets.only(right: 4),
+                                    child: Text(
+                                      "edited",
+                                      style: TextStyle(color: Colors.white38, fontSize: 8, fontStyle: FontStyle.italic),
+                                    ),
+                                  ),
+                                Text(
+                                  "${timestamp.hour.toString().padLeft(2, '0')}:${timestamp.minute.toString().padLeft(2, '0')}",
+                                  style: const TextStyle(color: Colors.white38, fontSize: 8),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+
+                    final Widget actionMenu = IconButton(
+                      icon: const Icon(Icons.more_vert, size: 16, color: Colors.white30),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: () {
+                        _showChatOptions(context, {
+                          'id': messageId,
+                          'senderId': senderId,
+                          'senderName': senderName,
+                          'text': text,
+                          'replyToId': replyToId,
+                          'replyToSenderName': replyToSenderName,
+                          'replyToText': replyToText,
+                          'isEdited': isEdited,
+                        }, isSelf, webrtc, auth);
+                      },
+                    );
+
+                    return Align(
+                      alignment: isSelf ? Alignment.centerRight : Alignment.centerLeft,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: isSelf
+                            ? [actionMenu, const SizedBox(width: 4), bubble]
+                            : [bubble, const SizedBox(width: 4), actionMenu],
+                      ),
+                    );
+                  },
+                ),
+        ),
+
+        const Divider(color: Color(0xFF262438), height: 1),
+
+        // Emoji Shortcut bar
+        Container(
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+          color: const Color(0xFF15141F),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceAround,
+            children: ['👍', '❤️', '😂', '😮', '😢', '🎉', '🎸', '🎵', '🔥'].map((emoji) {
+              return InkWell(
+                onTap: () {
+                  _chatInputController.text += emoji;
+                  _scrollToBottom();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.all(4.0),
+                  child: Text(emoji, style: const TextStyle(fontSize: 18)),
+                ),
+              );
+            }).toList(),
+          ),
+        ),
+
+        const Divider(color: Color(0xFF262438), height: 1),
+
+        // Reply Preview Bar
+        if (_replyingTo != null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            color: const Color(0xFF1E1C2E),
+            child: Row(
+              children: [
+                const Icon(Icons.reply, color: Color(0xFF8B5CF6), size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        "Replying to ${_replyingTo!['senderName']}",
+                        style: const TextStyle(
+                          color: Color(0xFFD53F8C),
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _replyingTo!['text'],
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, color: Colors.white54, size: 18),
+                  onPressed: () {
+                    setState(() {
+                      _replyingTo = null;
+                    });
+                  },
+                ),
+              ],
+            ),
+          ),
+
+        // Editing Message Preview Bar
+        if (_editingMessage != null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            color: const Color(0xFF1E1C2E),
+            child: Row(
+              children: [
+                const Icon(Icons.edit, color: Color(0xFF8B5CF6), size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        "Editing Message",
+                        style: TextStyle(
+                          color: Color(0xFFD53F8C),
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _editingMessage!['text'] ?? '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, color: Colors.white54, size: 18),
+                  onPressed: () {
+                    setState(() {
+                      _editingMessage = null;
+                      _chatInputController.clear();
+                    });
+                  },
+                ),
+              ],
+            ),
+          ),
+
+        // Message input row
+        Container(
+          padding: const EdgeInsets.all(8.0),
+          color: const Color(0xFF15141F),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _chatInputController,
+                  style: const TextStyle(color: Colors.white, fontSize: 13),
+                  decoration: InputDecoration(
+                    hintText: "Type a message...",
+                    hintStyle: const TextStyle(color: Colors.white38),
+                    filled: true,
+                    fillColor: const Color(0xFF1E1C2E),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                  onSubmitted: (_) => _sendChatMessage(webrtc, auth),
+                ),
+              ),
+              const SizedBox(width: 8),
+              IconButton(
+                icon: const Icon(Icons.send, color: Color(0xFF8B5CF6)),
+                onPressed: () => _sendChatMessage(webrtc, auth),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  void _showChatOptions(BuildContext context, Map<String, dynamic> msg, bool isSelf, WebRTCService webrtc, AuthService auth) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF15141F),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.only(
+          topLeft: Radius.circular(20),
+          topRight: Radius.circular(20),
+        ),
+      ),
+      builder: (context) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.reply, color: Colors.white),
+                title: const Text("Reply", style: TextStyle(color: Colors.white)),
+                onTap: () {
+                  Navigator.pop(context);
+                  setState(() {
+                    _replyingTo = msg;
+                    _editingMessage = null; // Clear edit when replying
+                  });
+                },
+              ),
+              if (isSelf) ...[
+                ListTile(
+                  leading: const Icon(Icons.edit, color: Colors.white),
+                  title: const Text("Edit Message", style: TextStyle(color: Colors.white)),
+                  onTap: () {
+                    Navigator.pop(context);
+                    setState(() {
+                      _editingMessage = msg;
+                      _replyingTo = null; // Clear reply when editing
+                      _chatInputController.text = msg['text'] ?? '';
+                    });
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.delete, color: Color(0xFFEF4444)),
+                  title: const Text("Delete Message", style: TextStyle(color: Color(0xFFEF4444))),
+                  onTap: () async {
+                    Navigator.pop(context);
+                    await _deleteChatMessage(msg['id'], webrtc, auth);
+                  },
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _deleteChatMessage(String messageId, WebRTCService webrtc, AuthService auth) async {
+    if (auth.isMockMode) {
+      webrtc.deleteMockChatMessage(messageId);
+    } else {
+      final roomId = _viewingRoomId;
+      if (roomId == null) return;
+      try {
+        await FirebaseFirestore.instance
+            .collection('rooms')
+            .doc(roomId)
+            .collection('messages')
+            .doc(messageId)
+            .delete();
+      } catch (e) {
+        debugPrint("Error deleting message: $e");
+      }
+    }
+  }
+
+  void _showMobileChatBottomSheet(BuildContext context, WebRTCService webrtc, AuthService auth) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF15141F),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.only(
+          topLeft: Radius.circular(20),
+          topRight: Radius.circular(20),
+        ),
+      ),
+      builder: (context) {
+        return Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(context).viewInsets.bottom,
+          ),
+          child: SizedBox(
+            height: MediaQuery.of(context).size.height * 0.65,
+            child: Column(
+              children: [
+                // Header
+                Padding(
+                  padding: const EdgeInsets.all(16.0),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        "Room Chat",
+                        style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close, color: Colors.white54, size: 20),
+                        onPressed: () {
+                          _isChatOpen = false;
+                          Navigator.pop(context);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(color: Color(0xFF262438), height: 1),
+                Expanded(
+                  child: _buildChatPanel(webrtc, auth, isMobile: true),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ).then((_) {
+      _isChatOpen = false;
+    });
   }
 }
