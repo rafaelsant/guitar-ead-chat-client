@@ -26,6 +26,7 @@ service cloud.firestore {
       allow read: if isAuthenticated();
       allow write: if isAuthenticated() && isOwner(userId);
 
+      // lastReadAt (unread badges) and hidden (channels hidden from the list)
       match /roomStates/{roomId} {
         allow read, write: if isAuthenticated() && isOwner(userId);
       }
@@ -51,6 +52,8 @@ service cloud.firestore {
       //  - append one join request to pendingRequests (the lobby);
       //  - once allowed, update call state (screen share, metronome, presence).
       allow update: if isAuthenticated() && (
+        // The host may change anything: approve people, edit invitedEmails
+        // (invite or uninvite, also mid-call), settings.
         resource.data.hostId == request.auth.uid ||
         (
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['allowedUserIds']) &&
@@ -110,7 +113,12 @@ service cloud.firestore {
           request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.get('allowedUserIds', [])
         );
         allow update: if isAuthenticated() && resource.data.senderId == request.auth.uid && request.resource.data.senderId == request.auth.uid;
-        allow delete: if isAuthenticated() && resource.data.senderId == request.auth.uid;
+        // The sender deletes their own message; the host deletes any message,
+        // so deleting a room can take its chat history with it.
+        allow delete: if isAuthenticated() && (
+          resource.data.senderId == request.auth.uid ||
+          get(/databases/$(database)/documents/rooms/$(roomId)).data.get('hostId', '') == request.auth.uid
+        );
       }
     }
   }

@@ -9,6 +9,7 @@ import '../ports.dart';
 class MemoryStore {
   final Map<String, Map<String, dynamic>> users = {};
   final Map<String, DateTime> lastReadAt = {}; // '$uid/$roomId'
+  final Map<String, Set<String>> hiddenRooms = {}; // uid -> roomIds
   final Map<String, Map<String, dynamic>> rooms = {};
   final Map<String, String> roomKeys = {};
   final Map<String, List<Map<String, dynamic>>> messages = {};
@@ -126,6 +127,17 @@ class MemoryUserRepository implements UserRepository {
   @override
   Stream<DateTime?> watchLastReadAt(String uid, String roomId) =>
       store.watch(() => store.lastReadAt['$uid/$roomId']);
+
+  @override
+  Stream<Set<String>> watchHiddenRooms(String uid) =>
+      store.watch(() => Set<String>.of(store.hiddenRooms[uid] ?? const {}));
+
+  @override
+  Future<void> setRoomHidden(String uid, String roomId, bool hidden) async {
+    final set = store.hiddenRooms.putIfAbsent(uid, () => {});
+    hidden ? set.add(roomId) : set.remove(roomId);
+    store.changed();
+  }
 }
 
 class MemoryRoomRepository implements RoomRepository {
@@ -192,6 +204,24 @@ class MemoryRoomRepository implements RoomRepository {
   @override
   Future<void> addAllowedUser(String roomId, String uid) =>
       _update(() => _arrayUnion(roomId, 'allowedUserIds', uid));
+
+  @override
+  Future<void> inviteEmails(String roomId, List<String> emails) => _update(() {
+        for (final email in emails) {
+          _arrayUnion(roomId, 'invitedEmails', email);
+        }
+      });
+
+  @override
+  Future<void> uninviteEmail(String roomId, String email) =>
+      _update(() => _arrayRemove(roomId, 'invitedEmails', email));
+
+  @override
+  Future<void> deleteRoom(String roomId) => _update(() {
+        store.rooms.remove(roomId);
+        store.roomKeys.remove(roomId);
+        store.messages.remove(roomId);
+      });
 
   @override
   Future<void> addJoinRequest(String roomId, Map<String, dynamic> request) =>

@@ -114,4 +114,43 @@ void main() {
     expect(urls, ['wss://a.example/ws', 'wss://b.example/ws']);
     await sub.cancel();
   });
+
+  test('invites: host adds and removes emails on an existing room', () async {
+    final rooms = backend.rooms;
+    await rooms.createRoom('lesson', {
+      'roomId': 'lesson',
+      'hostId': 'teacher',
+      'invitedEmails': ['a@x.com'],
+    });
+    await rooms.inviteEmails('lesson', ['b@x.com', 'a@x.com']);
+    expect((await rooms.getRoom('lesson'))!['invitedEmails'],
+        ['a@x.com', 'b@x.com']);
+    await rooms.uninviteEmail('lesson', 'a@x.com');
+    expect((await rooms.getRoom('lesson'))!['invitedEmails'], ['b@x.com']);
+  });
+
+  test('deleteRoom removes the room, its chat and its key', () async {
+    await backend.rooms.createRoom('old', {'roomId': 'old', 'hostId': 't'});
+    await backend.rooms.saveRoomKey('old', 'k');
+    await backend.chat.sendMessage('old', {'senderId': 't'});
+    await backend.rooms.deleteRoom('old');
+    expect(await backend.rooms.getRoom('old'), isNull);
+    expect(await backend.rooms.getRoomKey('old'), isNull);
+    expect(await backend.chat.watchMessages('old').first, isEmpty);
+  });
+
+  test('hidden rooms are per user and can be shown again', () async {
+    final users = backend.users;
+    final seen = <Set<String>>[];
+    final sub = users.watchHiddenRooms('u1').listen(seen.add);
+    await users.setRoomHidden('u1', 'old', true);
+    await users.setRoomHidden('u2', 'other', true);
+    await users.setRoomHidden('u1', 'old', false);
+    await pumpEventQueue();
+    expect(seen.first, isEmpty);
+    expect(seen.any((s) => s.length == 1 && s.contains('old')), isTrue);
+    expect(seen.last, isEmpty);
+    expect(await users.watchHiddenRooms('u2').first, {'other'});
+    await sub.cancel();
+  });
 }
