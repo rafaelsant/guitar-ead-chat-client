@@ -4136,6 +4136,18 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                         if (id != null) service.setAudioInputDevice(id);
                       },
                     ),
+                    if (service.voiceInputIsPhoneQuality)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 6),
+                        child: Text(
+                          "This mic records at phone quality (Bluetooth "
+                          "headset?). Using it also switches the headphones "
+                          "to phone quality. Pick another mic for your voice "
+                          "and keep the headset for listening.",
+                          style: TextStyle(
+                              color: AppColors.warningText, fontSize: 12),
+                        ),
+                      ),
                     if (service.channelMixerSupported) ...[
                     const SizedBox(height: 12),
                     DropdownButtonFormField<String?>(

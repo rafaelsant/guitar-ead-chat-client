@@ -319,6 +319,20 @@ class WebRTCService extends ChangeNotifier {
       ChannelMixer.isSupported &&
       (_inputChannelCount >= 2 || _audioDevices.length >= 2);
 
+  /// True when the voice device captures at phone quality (16 kHz or less),
+  /// typically a Bluetooth headset mic: opening it also switches the
+  /// headphones to hands-free mode, so everything heard there degrades too.
+  bool get voiceInputIsPhoneQuality {
+    final track = _rawAudioTrack;
+    if (track == null) return false;
+    try {
+      final rate = track.getSettings()['sampleRate'];
+      return rate is num && rate > 0 && rate <= 16000;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Whether this browser can mix inputs (per-input noise suppression,
   /// separate instrument device).
   bool get channelMixerSupported => ChannelMixer.isSupported;
@@ -379,28 +393,68 @@ class WebRTCService extends ChangeNotifier {
         }
       }
       final devices = await navigator.mediaDevices.enumerateDevices();
-      _audioDevices = devices
+      final inputs = devices
           .where((d) => d.kind == 'audioinput' && d.deviceId.isNotEmpty)
           .toList();
+      // Chrome adds "Default - X" and "Communications - X" entries that are
+      // the same hardware as X. Picking one of them plus X captured one
+      // device twice, and mixing the two copies (with a drifting offset)
+      // sounded like a tremolo. Hide them and point any choice at X.
+      final real = inputs.where((d) => !isAliasDevice(d)).toList();
+      String? resolve(String? id) {
+        if (id == null) return null;
+        final alias = inputs.where((d) => d.deviceId == id && isAliasDevice(d));
+        if (alias.isEmpty) return id;
+        return realDeviceForAlias(alias.first, real)?.deviceId ?? id;
+      }
+
+      _selectedAudioInputId = resolve(_selectedAudioInputId);
+      _instrumentInputId = resolve(_instrumentInputId);
+      _audioDevices = [
+        ...real,
+        // Keep an alias only if no real entry matches it.
+        ...inputs.where(
+            (d) => isAliasDevice(d) && realDeviceForAlias(d, real) == null),
+      ];
       final known =
           _audioDevices.any((d) => d.deviceId == _selectedAudioInputId);
       if (!known) {
         // Show the device actually captured (the browser's choice), else the
         // first one listed.
-        final capturing = _deviceIdOf(_rawAudioTrack);
+        final capturing = resolve(_deviceIdOf(_rawAudioTrack));
         _selectedAudioInputId = (capturing != null &&
                 _audioDevices.any((d) => d.deviceId == capturing))
             ? capturing
             : (_audioDevices.isNotEmpty ? _audioDevices.first.deviceId : null);
       }
       if (_instrumentInputId != null &&
-          !_audioDevices.any((d) => d.deviceId == _instrumentInputId)) {
+          (_instrumentInputId == _selectedAudioInputId ||
+              !_audioDevices.any((d) => d.deviceId == _instrumentInputId))) {
         _instrumentInputId = null;
       }
       notifyListeners();
     } catch (e) {
       debugPrint("Error loading audio devices: $e");
     }
+  }
+
+  @visibleForTesting
+  static bool isAliasDevice(MediaDeviceInfo d) =>
+      d.deviceId == 'default' || d.deviceId == 'communications';
+
+  // The real device behind a "Default - X" / "Communications - X" entry.
+  @visibleForTesting
+  static MediaDeviceInfo? realDeviceForAlias(
+      MediaDeviceInfo alias, List<MediaDeviceInfo> real) {
+    final dash = alias.label.indexOf(' - ');
+    final name = dash >= 0 ? alias.label.substring(dash + 3) : null;
+    for (final d in real) {
+      if (name != null && d.label == name) return d;
+    }
+    final sameGroup = real
+        .where((d) => d.groupId != null && d.groupId == alias.groupId)
+        .toList();
+    return sameGroup.length == 1 ? sameGroup.first : null;
   }
 
   static String? _deviceIdOf(MediaStreamTrack? track) {
