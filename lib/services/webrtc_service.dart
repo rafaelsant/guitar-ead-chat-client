@@ -4,6 +4,109 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'chat_encryptor.dart';
 
+/// Opus settings for instrument-quality lesson audio.
+/// Stereo at 128 kbps with 10 ms packets keeps a guitar's full range and
+/// stereo image while lowering latency versus the browser default
+/// (mono, ~32 kbps, 20 ms). Must match the Go SFU's Opus fmtp line.
+const int kOpusMaxAverageBitrate = 128000;
+const int kOpusPacketTimeMs = 10;
+
+/// Rewrites every Opus payload in [sdp] to request stereo, a high average
+/// bitrate and a short packet time. Applied to both local and remote
+/// descriptions so the browser's encoder and the far end agree, whether the
+/// other side is a browser (1:1) or the Pion SFU.
+RTCSessionDescription _tunedDescription(RTCSessionDescription d) =>
+    RTCSessionDescription(d.sdp == null ? null : tuneOpusSdp(d.sdp!), d.type);
+
+String tuneOpusSdp(String sdp) {
+  final eol = sdp.contains('\r\n') ? '\r\n' : '\n';
+  final hadTrailingEol = sdp.endsWith(eol);
+  final lines = sdp.split(eol);
+  if (hadTrailingEol) lines.removeLast();
+
+  final rtpmap = RegExp(r'^a=rtpmap:(\d+) opus/48000', caseSensitive: false);
+  final opusPts = <String>{
+    for (final l in lines)
+      if (rtpmap.firstMatch(l) case final m?) m.group(1)!,
+  };
+  if (opusPts.isEmpty) return sdp;
+
+  const wanted = {
+    'minptime': '10',
+    'useinbandfec': '1',
+    'stereo': '1',
+    'sprop-stereo': '1',
+    'maxaveragebitrate': '$kOpusMaxAverageBitrate',
+  };
+
+  String tuneFmtp(String pt, String params) {
+    final map = <String, String>{};
+    for (final p in params.split(';')) {
+      final kv = p.trim();
+      if (kv.isEmpty) continue;
+      final i = kv.indexOf('=');
+      if (i < 0) {
+        map[kv] = '';
+      } else {
+        map[kv.substring(0, i)] = kv.substring(i + 1);
+      }
+    }
+    map.addAll(wanted);
+    final joined = map.entries
+        .map((e) => e.value.isEmpty ? e.key : '${e.key}=${e.value}')
+        .join(';');
+    return 'a=fmtp:$pt $joined';
+  }
+
+  final out = <String>[];
+  var inOpusAudio = false;
+  var ptimeWritten = false;
+  final seenFmtp = <String>{};
+
+  void closeSection() {
+    if (inOpusAudio && !ptimeWritten) {
+      out.add('a=ptime:$kOpusPacketTimeMs');
+    }
+    inOpusAudio = false;
+    ptimeWritten = false;
+  }
+
+  for (var i = 0; i < lines.length; i++) {
+    final line = lines[i];
+    if (line.startsWith('m=')) {
+      closeSection();
+      if (line.startsWith('m=audio')) {
+        final pts = line.split(' ').skip(3);
+        inOpusAudio = pts.any(opusPts.contains);
+      }
+      out.add(line);
+      continue;
+    }
+    if (inOpusAudio && line.startsWith('a=ptime:')) {
+      if (!ptimeWritten) out.add('a=ptime:$kOpusPacketTimeMs');
+      ptimeWritten = true;
+      continue;
+    }
+    final fmtp = RegExp(r'^a=fmtp:(\d+) (.*)$').firstMatch(line);
+    if (fmtp != null && opusPts.contains(fmtp.group(1))) {
+      seenFmtp.add(fmtp.group(1)!);
+      out.add(tuneFmtp(fmtp.group(1)!, fmtp.group(2)!));
+      continue;
+    }
+    out.add(line);
+    final rm = rtpmap.firstMatch(line);
+    if (rm != null) {
+      // Add an fmtp line right after rtpmap when the SDP has none for Opus.
+      final pt = rm.group(1)!;
+      final hasFmtp = lines.any((l) => l.startsWith('a=fmtp:$pt '));
+      if (!hasFmtp && seenFmtp.add(pt)) out.add(tuneFmtp(pt, ''));
+    }
+  }
+  closeSection();
+
+  return out.join(eol) + (hadTrailingEol ? eol : '');
+}
+
 class ChatMessage {
   final String id;
   final String senderId;
@@ -329,9 +432,10 @@ class WebRTCService extends ChangeNotifier {
 
         if (_peerConnection == null) return;
         await _peerConnection!.setRemoteDescription(
-          RTCSessionDescription(sdp, 'offer'),
+          RTCSessionDescription(tuneOpusSdp(sdp), 'offer'),
         );
-        final answer = await _peerConnection!.createAnswer({});
+        final answer = _tunedDescription(
+            await _peerConnection!.createAnswer({}));
         await _peerConnection!.setLocalDescription(answer);
 
         // Send Answer back
@@ -355,7 +459,7 @@ class WebRTCService extends ChangeNotifier {
         if (_peerConnection == null) return;
         final String sdp = payload['sdp'];
         await _peerConnection!.setRemoteDescription(
-          RTCSessionDescription(sdp, 'answer'),
+          RTCSessionDescription(tuneOpusSdp(sdp), 'answer'),
         );
         break;
 
@@ -572,7 +676,8 @@ class WebRTCService extends ChangeNotifier {
         final track = _screenStream!.getVideoTracks().first;
         await _peerConnection!.addTrack(track, _screenStream!);
         // Trigger renegotiation
-        final offer = await _peerConnection!.createOffer({});
+        final offer = _tunedDescription(
+            await _peerConnection!.createOffer({}));
         await _peerConnection!.setLocalDescription(offer);
         if (_callType == 'p2p') {
           _channel?.sink.add(jsonEncode({
@@ -838,7 +943,8 @@ class WebRTCService extends ChangeNotifier {
       }
     };
 
-    final offer = await _peerConnection!.createOffer({});
+    final offer = _tunedDescription(
+        await _peerConnection!.createOffer({}));
     await _peerConnection!.setLocalDescription(offer);
     _channel!.sink.add(jsonEncode({
       'type': 'offer',
@@ -944,7 +1050,8 @@ class WebRTCService extends ChangeNotifier {
     };
 
     if (isOfferer) {
-      final offer = await _peerConnection!.createOffer({});
+      final offer = _tunedDescription(
+          await _peerConnection!.createOffer({}));
       await _peerConnection!.setLocalDescription(offer);
       _channel!.sink.add(jsonEncode({
         'type': 'offer',
