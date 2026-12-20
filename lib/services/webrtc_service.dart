@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+import 'channel_mixer.dart';
 import 'chat_encryptor.dart';
 
 /// Opus settings for instrument-quality lesson audio.
@@ -231,6 +232,14 @@ class WebRTCService extends ChangeNotifier {
   bool _isMuted = false;
   bool _isCameraOn = true;
   bool _noiseSuppressionEnabled = false;
+
+  // Per-input channel routing for multi-input audio interfaces
+  // (e.g. input 1 = voice mic, input 2 = guitar).
+  MediaStreamTrack? _rawAudioTrack; // unprocessed capture track
+  ChannelMixer? _mixer;
+  int _inputChannelCount = 1;
+  final List<bool> _channelNoiseSuppression = [false, false];
+  bool _centreInputs = true;
   String? _roomId;
   String? _callType; // "p2p" or "sfu"
   String? _myUserId;
@@ -265,6 +274,23 @@ class WebRTCService extends ChangeNotifier {
   bool get isMuted => _isMuted;
   bool get isCameraOn => _isCameraOn;
   bool get noiseSuppressionEnabled => _noiseSuppressionEnabled;
+
+  /// Number of channels the selected input delivers (2 for a stereo or
+  /// two-input audio interface).
+  int get inputChannelCount => _inputChannelCount;
+
+  /// Whether per-input controls can be offered on this platform/input.
+  bool get perChannelControlsAvailable =>
+      ChannelMixer.isSupported && _inputChannelCount >= 2;
+
+  bool channelNoiseSuppression(int index) => _channelNoiseSuppression[index];
+
+  /// True: both inputs are centred (mic + guitar heard in both ears).
+  /// False: input 1 left, input 2 right (a true stereo source).
+  bool get centreInputs => _centreInputs;
+
+  /// Whether the per-input mixer is currently processing the sent audio.
+  bool get channelMixerActive => _mixer != null;
   bool get isScreenSharing => _screenStream != null;
   String? get roomId => _roomId;
   String? get callType => _callType;
@@ -434,8 +460,8 @@ class WebRTCService extends ChangeNotifier {
         await _peerConnection!.setRemoteDescription(
           RTCSessionDescription(tuneOpusSdp(sdp), 'offer'),
         );
-        final answer = _tunedDescription(
-            await _peerConnection!.createAnswer({}));
+        final answer =
+            _tunedDescription(await _peerConnection!.createAnswer({}));
         await _peerConnection!.setLocalDescription(answer);
 
         // Send Answer back
@@ -676,8 +702,7 @@ class WebRTCService extends ChangeNotifier {
         final track = _screenStream!.getVideoTracks().first;
         await _peerConnection!.addTrack(track, _screenStream!);
         // Trigger renegotiation
-        final offer = _tunedDescription(
-            await _peerConnection!.createOffer({}));
+        final offer = _tunedDescription(await _peerConnection!.createOffer({}));
         await _peerConnection!.setLocalDescription(offer);
         if (_callType == 'p2p') {
           _channel?.sink.add(jsonEncode({
@@ -804,6 +829,12 @@ class WebRTCService extends ChangeNotifier {
         }
       }
     }
+
+    final audioTracks = _localStream?.getAudioTracks() ?? const [];
+    if (audioTracks.isNotEmpty) {
+      _rawAudioTrack = audioTracks.first;
+      await _applyAudioRouting();
+    }
   }
 
   // Hot-swap audio tracks on device selection change or constraint toggles
@@ -831,30 +862,14 @@ class WebRTCService extends ChangeNotifier {
       }
       final newAudioTrack = newStream.getAudioTracks().first;
 
-      if (_peerConnection != null) {
-        final senders = await _peerConnection!.getSenders();
-        final audioSender = senders.firstWhere(
-          (s) => s.track?.kind == 'audio',
-          orElse: () => throw Exception("Audio sender not found"),
-        );
-        await audioSender.replaceTrack(newAudioTrack);
-        debugPrint("Successfully replaced audio track in RTCRtpSender.");
+      final oldRawTrack = _rawAudioTrack;
+      _rawAudioTrack = newAudioTrack;
+      // Builds the new send path (mixer or raw), swaps it into the sender
+      // and the local stream, and releases the old mixer.
+      await _applyAudioRouting();
+      if (oldRawTrack != null && oldRawTrack.id != newAudioTrack.id) {
+        await oldRawTrack.stop();
       }
-
-      // Stop old audio tracks
-      final oldAudioTracks = _localStream!.getAudioTracks();
-      for (var track in oldAudioTracks) {
-        track.stop();
-        _localStream!.removeTrack(track);
-      }
-
-      // Add the new audio track to local stream
-      _localStream!.addTrack(newAudioTrack);
-
-      // Apply mute state
-      newAudioTrack.enabled = !_isMuted;
-
-      notifyListeners();
       debugPrint("Successfully hot-swapped audio track locally.");
     } catch (e) {
       debugPrint("Error hot-swapping local audio track: $e");
@@ -943,8 +958,7 @@ class WebRTCService extends ChangeNotifier {
       }
     };
 
-    final offer = _tunedDescription(
-        await _peerConnection!.createOffer({}));
+    final offer = _tunedDescription(await _peerConnection!.createOffer({}));
     await _peerConnection!.setLocalDescription(offer);
     _channel!.sink.add(jsonEncode({
       'type': 'offer',
@@ -991,7 +1005,8 @@ class WebRTCService extends ChangeNotifier {
       // Set the camera stream ID on the first track/stream we receive
       _p2pCameraStreamId ??= stream.id;
 
-      final bool isScreenShare = stream.id != _p2pCameraStreamId && event.track.kind == 'video';
+      final bool isScreenShare =
+          stream.id != _p2pCameraStreamId && event.track.kind == 'video';
 
       if (isScreenShare) {
         final screenId = '${targetUserId}_screen';
@@ -1050,8 +1065,7 @@ class WebRTCService extends ChangeNotifier {
     };
 
     if (isOfferer) {
-      final offer = _tunedDescription(
-          await _peerConnection!.createOffer({}));
+      final offer = _tunedDescription(await _peerConnection!.createOffer({}));
       await _peerConnection!.setLocalDescription(offer);
       _channel!.sink.add(jsonEncode({
         'type': 'offer',
@@ -1142,11 +1156,122 @@ class WebRTCService extends ChangeNotifier {
   // Toggle noise suppression dynamically
   Future<void> toggleNoiseSuppression() async {
     _noiseSuppressionEnabled = !_noiseSuppressionEnabled;
+    if (_noiseSuppressionEnabled) {
+      // Whole-input suppression replaces any per-input suppression.
+      _channelNoiseSuppression.fillRange(
+          0, _channelNoiseSuppression.length, false);
+    }
     notifyListeners();
     if (_localStream != null) {
       await _reacquireLocalAudioTrack();
       debugPrint("Noise suppression toggled to: $_noiseSuppressionEnabled.");
     }
+  }
+
+  /// Turns noise suppression on or off for one input of a multi-input
+  /// interface (0 = input 1, 1 = input 2), leaving the other input clean.
+  Future<void> setChannelNoiseSuppression(int index, bool enabled) async {
+    _channelNoiseSuppression[index] = enabled;
+    if (enabled && _noiseSuppressionEnabled) {
+      // Browser suppression works on the whole input, so it must be off for
+      // per-input suppression; recapture raw audio.
+      _noiseSuppressionEnabled = false;
+      notifyListeners();
+      if (_localStream != null) await _reacquireLocalAudioTrack();
+      return;
+    }
+    notifyListeners();
+    await _applyAudioRouting();
+  }
+
+  /// Centre both inputs (voice + guitar in both ears) or keep them hard
+  /// left/right for a true stereo source.
+  Future<void> setCentreInputs(bool centre) async {
+    _centreInputs = centre;
+    notifyListeners();
+    await _applyAudioRouting();
+  }
+
+  bool get _wantsMixer =>
+      ChannelMixer.isSupported &&
+      _inputChannelCount >= 2 &&
+      (_centreInputs || _channelNoiseSuppression.contains(true));
+
+  static int _channelCountOf(MediaStreamTrack track) {
+    try {
+      final count = track.getSettings()['channelCount'];
+      if (count is num && count > 0) return count.toInt();
+    } catch (_) {}
+    return 1;
+  }
+
+  // Chooses what audio is sent: the raw capture track, or the per-input
+  // mixer output, and swaps it into the peer connection and local stream.
+  Future<void> _applyAudioRouting() async {
+    final raw = _rawAudioTrack;
+    final stream = _localStream;
+    if (raw == null || stream == null) return;
+
+    _inputChannelCount = _channelCountOf(raw);
+
+    ChannelMixer? oldMixer;
+    MediaStreamTrack sendTrack = raw;
+    if (_wantsMixer) {
+      if (_mixer == null || _mixer!.source.id != raw.id) {
+        oldMixer = _mixer;
+        _mixer = null;
+        try {
+          _mixer = await ChannelMixer.create(raw);
+        } catch (e) {
+          debugPrint("Channel mixer unavailable, sending raw input: $e");
+        }
+      }
+      final mixer = _mixer;
+      if (mixer != null) {
+        for (var i = 0; i < mixer.channelCount && i < 2; i++) {
+          mixer.setChannel(
+            i,
+            noiseSuppression: _channelNoiseSuppression[i],
+            pan: _centreInputs ? 0.0 : (i == 0 ? -1.0 : 1.0),
+          );
+        }
+        sendTrack = mixer.track;
+      }
+    } else {
+      oldMixer = _mixer;
+      _mixer = null;
+    }
+
+    sendTrack.enabled = !_isMuted;
+
+    if (_peerConnection != null) {
+      try {
+        final senders = await _peerConnection!.getSenders();
+        for (final sender in senders) {
+          if (sender.track?.kind == 'audio' &&
+              sender.track?.id != sendTrack.id) {
+            await sender.replaceTrack(sendTrack);
+            debugPrint("Replaced audio track in RTCRtpSender.");
+          }
+        }
+      } catch (e) {
+        debugPrint("Error replacing audio sender track: $e");
+      }
+    }
+
+    for (final t in stream.getAudioTracks()) {
+      if (t.id != sendTrack.id) {
+        await stream.removeTrack(t);
+        // The raw track and a still-active mixer track are owned elsewhere;
+        // anything else (an old raw track) is stopped by the caller.
+      }
+    }
+    if (!stream.getAudioTracks().any((t) => t.id == sendTrack.id)) {
+      await stream.addTrack(sendTrack);
+    }
+
+    await oldMixer?.dispose();
+    notifyListeners();
   }
 
   void _cleanup() {
@@ -1176,6 +1301,11 @@ class WebRTCService extends ChangeNotifier {
       _localStream!.getTracks().forEach((track) => track.stop());
       _localStream = null;
     }
+    _mixer?.dispose();
+    _mixer = null;
+    _rawAudioTrack?.stop();
+    _rawAudioTrack = null;
+    _inputChannelCount = 1;
 
     if (_localRenderer != null) {
       _localRenderer!.srcObject = null;

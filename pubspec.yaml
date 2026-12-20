@@ -5,12 +5,14 @@ publish_to: 'none'
 version: 1.0.0+1
 
 environment:
-  sdk: '>=3.0.0 <4.0.0'
+  sdk: '>=3.3.0 <4.0.0'
 
 dependencies:
   flutter:
     sdk: flutter
   flutter_webrtc: any
+  dart_webrtc: any
+  web: any
   firebase_core: any
   firebase_auth: any
   cloud_firestore: any

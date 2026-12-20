@@ -3409,6 +3409,89 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     return list;
   }
 
+  // Per-input noise suppression and panning for two-input audio interfaces
+  Future<void> _showInputChannelsDialog(WebRTCService service) async {
+    Widget channelSwitch(int index, String hint) {
+      return SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        activeColor: const Color(0xFF8B5CF6),
+        title: Text("Input ${index + 1}: noise suppression",
+            style: const TextStyle(color: Colors.white, fontSize: 14)),
+        subtitle: Text(hint,
+            style: const TextStyle(color: Colors.white54, fontSize: 12)),
+        value: service.channelNoiseSuppression(index),
+        onChanged: (v) => service.setChannelNoiseSuppression(index, v),
+      );
+    }
+
+    await showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          backgroundColor: const Color(0xFF15141F),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Text("Input channels",
+              style:
+                  TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+          content: ListenableBuilder(
+            listenable: service,
+            builder: (context, _) {
+              return SizedBox(
+                width: 360,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      "Clean up one input, such as your voice mic, and leave "
+                      "the other, such as your guitar, untouched.",
+                      style: TextStyle(color: Colors.white70, fontSize: 13),
+                    ),
+                    const SizedBox(height: 8),
+                    channelSwitch(0, "e.g. voice mic"),
+                    channelSwitch(1, "e.g. guitar"),
+                    const Divider(color: Colors.white12),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: const Color(0xFF8B5CF6),
+                      title: const Text("Centre both inputs",
+                          style: TextStyle(color: Colors.white, fontSize: 14)),
+                      subtitle: const Text(
+                          "On: voice and guitar in both ears. Off: input 1 "
+                          "left, input 2 right, for a stereo source.",
+                          style:
+                              TextStyle(color: Colors.white54, fontSize: 12)),
+                      value: service.centreInputs,
+                      onChanged: (v) => service.setCentreInputs(v),
+                    ),
+                    if (service.noiseSuppressionEnabled)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 8),
+                        child: Text(
+                          "Whole-input noise suppression is on. Turning on "
+                          "an input here switches it off.",
+                          style:
+                              TextStyle(color: Colors.amber, fontSize: 12),
+                        ),
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child:
+                  const Text("DONE", style: TextStyle(color: Colors.white54)),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   // Call dashboard controls
   Widget _buildCallControls(WebRTCService service, AuthService auth) {
     final bool isMobile = MediaQuery.of(context).size.width < 700;
@@ -3475,6 +3558,30 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           onPressed: () => service.toggleNoiseSuppression(),
         ),
         SizedBox(width: isMobile ? 8 : 12),
+
+        // Per-input controls (two-input audio interfaces)
+        if (service.perChannelControlsAvailable) ...[
+          IconButton(
+            iconSize: isMobile ? 28 : 32,
+            icon: Container(
+              padding: EdgeInsets.all(isMobile ? 10 : 12),
+              decoration: BoxDecoration(
+                color: service.channelMixerActive
+                    ? const Color(0xFF8B5CF6)
+                    : const Color(0xFF262438),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Icons.tune,
+                color: Colors.white,
+                size: isMobile ? 18 : 22,
+              ),
+            ),
+            tooltip: "Input channels",
+            onPressed: () => _showInputChannelsDialog(service),
+          ),
+          SizedBox(width: isMobile ? 8 : 12),
+        ],
 
         // Mute Button
         IconButton(
