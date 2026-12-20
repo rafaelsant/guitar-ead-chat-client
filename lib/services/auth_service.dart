@@ -38,7 +38,7 @@ class AuthService extends ChangeNotifier {
       debugPrint("AuthService initialized in Mock Mode.");
     } else {
       // Listen to auth state changes
-      _auth!.authStateChanges().listen(_onAuthStateChanged);
+      _auth.authStateChanges().listen(_onAuthStateChanged);
     }
   }
 
