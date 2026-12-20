@@ -49,6 +49,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
   // Chat States
   bool _isChatOpen = false;
+  // When a pinned camera has a second (picking-hand) camera, show both side
+  // by side. Users can switch this off to see one camera alone.
+  bool _showHandCamerasTogether = true;
   int _rightPanelTabIndex = 0;
   DateTime _joinTime = DateTime.now();
   StreamSubscription<QuerySnapshot>? _chatSubscription;
@@ -2672,6 +2675,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
                     final List<Widget> tiles = [];
                     tiles.add(_buildLocalParticipantVideo(service, isSmall: isCompact));
+                    if (service.isSecondCameraOn) {
+                      tiles.add(_buildLocalSecondCameraTile(service,
+                          isSmall: isCompact));
+                    }
                     if (localSharing) {
                       tiles.add(_buildLocalScreenTile(service, isSmall: isCompact));
                     }
@@ -3045,10 +3052,17 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                           _pinnedParticipantId = 'local';
                         } else if (val == 'unpin') {
                           _pinnedParticipantId = 'grid';
+                        } else if (val == 'hands_alone') {
+                          _pinnedParticipantId = 'local';
+                          _showHandCamerasTogether = false;
+                        } else if (val == 'hands_together') {
+                          _pinnedParticipantId = 'local';
+                          _showHandCamerasTogether = true;
                         }
                       });
                     },
                     itemBuilder: (context) => [
+                      ..._handCameraMenuItems(service, 'local'),
                       if (_pinnedParticipantId == 'local')
                         const PopupMenuItem(
                           value: 'unpin',
@@ -3172,11 +3186,216 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     );
   }
 
+  // Menu entries to switch between both hand cameras and one camera alone.
+  // Only shown for a person who has a second camera on.
+  List<PopupMenuEntry<String>> _handCameraMenuItems(
+      WebRTCService service, String tileId) {
+    const suffix = WebRTCService.secondCameraSuffix;
+    final bool hasPair;
+    if (tileId == 'local' || tileId == 'local_cam2') {
+      hasPair = service.isSecondCameraOn;
+    } else {
+      final base = tileId.endsWith(suffix)
+          ? tileId.substring(0, tileId.length - suffix.length)
+          : tileId;
+      final ids = service.remoteParticipants.map((p) => p.userId).toSet();
+      hasPair = ids.contains(base) && ids.contains('$base$suffix');
+    }
+    if (!hasPair) return [];
+    return [
+      PopupMenuItem(
+        value: _showHandCamerasTogether ? 'hands_alone' : 'hands_together',
+        child: Text(
+            _showHandCamerasTogether
+                ? "Focus this camera alone"
+                : "Focus both hand cameras",
+            style: const TextStyle(color: Colors.white, fontSize: 13)),
+      ),
+    ];
+  }
+
+  // Local second (picking-hand) camera tile
+  Widget _buildLocalSecondCameraTile(WebRTCService service,
+      {bool isSmall = false}) {
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E1C2E),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+            color: const Color(0xFF8B5CF6).withOpacity(0.5), width: 2),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: Stack(
+          children: [
+            service.secondCameraRenderer != null
+                ? RTCVideoView(service.secondCameraRenderer!,
+                    objectFit:
+                        RTCVideoViewObjectFit.RTCVideoViewObjectFitContain)
+                : Container(color: const Color(0xFF1A1829)),
+            Positioned(
+              bottom: isSmall ? 6 : 12,
+              left: isSmall ? 6 : 12,
+              child: Container(
+                padding: EdgeInsets.symmetric(
+                    horizontal: isSmall ? 6 : 8, vertical: isSmall ? 2 : 4),
+                decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(0.6),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.back_hand,
+                        color: const Color(0xFF8B5CF6),
+                        size: isSmall ? 9 : 11),
+                    const SizedBox(width: 4),
+                    Text(
+                      'You (Picking hand)',
+                      style: TextStyle(
+                          color: Colors.white,
+                          fontSize: isSmall ? 9 : 11,
+                          fontWeight: FontWeight.bold),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Positioned(
+              top: isSmall ? 4 : 8,
+              right: isSmall ? 4 : 8,
+              child: ClipOval(
+                child: Material(
+                  color: Colors.black.withOpacity(0.6),
+                  child: PopupMenuButton<String>(
+                    icon: Icon(Icons.more_vert,
+                        color: Colors.white, size: isSmall ? 16 : 20),
+                    padding: isSmall
+                        ? const EdgeInsets.all(4)
+                        : const EdgeInsets.all(8),
+                    constraints: isSmall
+                        ? const BoxConstraints(minWidth: 32, minHeight: 32)
+                        : null,
+                    tooltip: "Options",
+                    color: const Color(0xFF1E1C2E),
+                    onSelected: (val) {
+                      if (val == 'stop') {
+                        service.stopSecondCamera();
+                        return;
+                      }
+                      setState(() {
+                        if (val == 'pin') {
+                          _pinnedParticipantId = 'local_cam2';
+                        } else if (val == 'unpin') {
+                          _pinnedParticipantId = 'grid';
+                        } else if (val == 'hands_alone') {
+                          _pinnedParticipantId = 'local_cam2';
+                          _showHandCamerasTogether = false;
+                        } else if (val == 'hands_together') {
+                          _pinnedParticipantId = 'local_cam2';
+                          _showHandCamerasTogether = true;
+                        }
+                      });
+                    },
+                    itemBuilder: (context) => [
+                      ..._handCameraMenuItems(service, 'local_cam2'),
+                      if (_pinnedParticipantId == 'local_cam2')
+                        const PopupMenuItem(
+                          value: 'unpin',
+                          child: Text("Unfocus Video",
+                              style: TextStyle(
+                                  color: Colors.white, fontSize: 13)),
+                        )
+                      else
+                        const PopupMenuItem(
+                          value: 'pin',
+                          child: Text("Focus Video",
+                              style: TextStyle(
+                                  color: Colors.white, fontSize: 13)),
+                        ),
+                      const PopupMenuItem(
+                        value: 'stop',
+                        child: Text("Turn off second camera",
+                            style: TextStyle(
+                                color: Color(0xFFEF4444), fontSize: 13)),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // Turn the second camera on (asking which camera when there is a choice)
+  // or off.
+  Future<void> _toggleSecondCamera(WebRTCService service) async {
+    if (service.isSecondCameraOn) {
+      await service.stopSecondCamera();
+      return;
+    }
+    await service.loadVideoDevices();
+    if (!mounted) return;
+    final mainId = service.mainCameraDeviceId;
+    final candidates = service.videoDevices
+        .where((d) => d.deviceId.isNotEmpty && d.deviceId != mainId)
+        .toList();
+    if (service.videoDevices.length < 2 || candidates.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text(
+                'Only one camera found. Plug in a second webcam (or use your phone as a webcam) to show your picking hand.')),
+      );
+      return;
+    }
+
+    String? deviceId;
+    if (candidates.length == 1) {
+      deviceId = candidates.first.deviceId;
+    } else {
+      deviceId = await showDialog<String>(
+        context: context,
+        builder: (context) => SimpleDialog(
+          backgroundColor: const Color(0xFF1E1C2E),
+          title: const Text('Which camera shows your picking hand?',
+              style: TextStyle(color: Colors.white, fontSize: 16)),
+          children: [
+            for (final (i, d) in candidates.indexed)
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(context, d.deviceId),
+                child: Text(
+                  d.label.isNotEmpty ? d.label : 'Camera ${i + 1}',
+                  style: const TextStyle(color: Colors.white70),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+    if (deviceId == null) return;
+
+    final ok = await service.startSecondCamera(deviceId);
+    if (!ok && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text(
+                'Could not open that camera. Is another app using it?')),
+      );
+    }
+  }
+
   // Remote Video Card (with individual volume controls)
   Widget _buildRemoteParticipantVideo(
       WebRTCService service, RemoteParticipant p,
       {bool isSmall = false}) {
     final bool isScreenTile = p.userId.endsWith('_screen');
+    final bool isSecondCamTile =
+        p.userId.endsWith(WebRTCService.secondCameraSuffix);
+    // Video-only tiles: no volume controls
+    final bool isVideoOnlyTile = isScreenTile || isSecondCamTile;
     return Container(
       decoration: BoxDecoration(
         color: const Color(0xFF1E1C2E),
@@ -3210,11 +3429,18 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                               color: const Color(0xFF8B5CF6),
                               size: isSmall ? 9 : 12),
                         if (isScreenTile) const SizedBox(width: 4),
+                        if (isSecondCamTile)
+                          Icon(Icons.back_hand,
+                              color: const Color(0xFF8B5CF6),
+                              size: isSmall ? 9 : 12),
+                        if (isSecondCamTile) const SizedBox(width: 4),
                         Expanded(
                           child: Text(
                             isScreenTile
                                 ? '${p.username} (Screen)'
-                                : p.username,
+                                : isSecondCamTile
+                                    ? '${p.username} (Picking hand)'
+                                    : p.username,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -3223,7 +3449,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                                 fontWeight: FontWeight.bold),
                           ),
                         ),
-                        if (isSmall && !isScreenTile)
+                        if (isSmall && !isVideoOnlyTile)
                           Icon(
                               p.volume == 0
                                   ? Icons.volume_off
@@ -3232,7 +3458,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                               size: 12),
                       ],
                     ),
-                    if (!isSmall && !isScreenTile) ...[
+                    if (!isSmall && !isVideoOnlyTile) ...[
                       const SizedBox(height: 4),
                       Row(
                         children: [
@@ -3308,10 +3534,17 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                           _pinnedParticipantId = p.userId;
                         } else if (val == 'unpin') {
                           _pinnedParticipantId = 'grid';
+                        } else if (val == 'hands_alone') {
+                          _pinnedParticipantId = p.userId;
+                          _showHandCamerasTogether = false;
+                        } else if (val == 'hands_together') {
+                          _pinnedParticipantId = p.userId;
+                          _showHandCamerasTogether = true;
                         }
                       });
                     },
                     itemBuilder: (context) => [
+                      ..._handCameraMenuItems(service, p.userId),
                       if (_pinnedParticipantId == p.userId)
                         const PopupMenuItem(
                           value: 'unpin',
@@ -3337,16 +3570,57 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     );
   }
 
+  // Main camera + second (picking-hand) camera ids of the pinned person, when
+  // both are live and the side-by-side view is on. Null otherwise.
+  List<String>? _pinnedHandCameraPair(WebRTCService service) {
+    if (!_showHandCamerasTogether) return null;
+    final id = _pinnedParticipantId;
+    if (id == null || id == 'grid' || id == 'local_screen') return null;
+    if (id == 'local' || id == 'local_cam2') {
+      return service.isSecondCameraOn ? ['local', 'local_cam2'] : null;
+    }
+    const suffix = WebRTCService.secondCameraSuffix;
+    final ids = service.remoteParticipants.map((p) => p.userId).toSet();
+    if (id.endsWith(suffix)) {
+      final base = id.substring(0, id.length - suffix.length);
+      return ids.contains(base) ? [base, id] : null;
+    }
+    if (id.endsWith('_screen')) return null;
+    return ids.contains('$id$suffix') ? [id, '$id$suffix'] : null;
+  }
+
   Widget _buildPinnedVideo(WebRTCService service) {
-    if (_pinnedParticipantId == 'local') {
+    final pair = _pinnedHandCameraPair(service);
+    if (pair == null) {
+      return _buildPinnedVideoFor(service, _pinnedParticipantId);
+    }
+    // Fretting hand and picking hand side by side (stacked on narrow screens)
+    return LayoutBuilder(builder: (context, constraints) {
+      final bool stack = constraints.maxWidth < 600;
+      final children = [
+        Expanded(child: _buildPinnedVideoFor(service, pair[0])),
+        SizedBox(width: stack ? 0 : 8, height: stack ? 8 : 0),
+        Expanded(child: _buildPinnedVideoFor(service, pair[1])),
+      ];
+      return stack
+          ? Column(children: children)
+          : Row(children: children);
+    });
+  }
+
+  Widget _buildPinnedVideoFor(WebRTCService service, String? pinnedId) {
+    if (pinnedId == 'local') {
       return _buildLocalParticipantVideo(service, isSmall: false);
     }
-    if (_pinnedParticipantId == 'local_screen') {
+    if (pinnedId == 'local_screen') {
       return _buildLocalScreenTile(service, isSmall: false);
+    }
+    if (pinnedId == 'local_cam2' && service.isSecondCameraOn) {
+      return _buildLocalSecondCameraTile(service, isSmall: false);
     }
 
     final pIndex = service.remoteParticipants
-        .indexWhere((p) => p.userId == _pinnedParticipantId);
+        .indexWhere((p) => p.userId == pinnedId);
     if (pIndex != -1) {
       return _buildRemoteParticipantVideo(
           service, service.remoteParticipants[pIndex],
@@ -3364,15 +3638,32 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
   List<Widget> _buildNonPinnedVideos(WebRTCService service) {
     final List<Widget> list = [];
+    final shownLarge = {
+      if (_pinnedParticipantId != null) _pinnedParticipantId!,
+      ...?_pinnedHandCameraPair(service),
+    };
 
     // Local camera (unless pinned)
-    if (_pinnedParticipantId != 'local') {
+    if (!shownLarge.contains('local')) {
       list.add(
         Padding(
           padding: const EdgeInsets.only(right: 12),
           child: AspectRatio(
             aspectRatio: 1.2,
             child: _buildLocalParticipantVideo(service, isSmall: true),
+          ),
+        ),
+      );
+    }
+
+    // Local second camera (unless pinned)
+    if (service.isSecondCameraOn && !shownLarge.contains('local_cam2')) {
+      list.add(
+        Padding(
+          padding: const EdgeInsets.only(right: 12),
+          child: AspectRatio(
+            aspectRatio: 1.2,
+            child: _buildLocalSecondCameraTile(service, isSmall: true),
           ),
         ),
       );
@@ -3393,7 +3684,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
     // Remote participants
     for (var p in service.remoteParticipants) {
-      if (p.userId != _pinnedParticipantId) {
+      if (!shownLarge.contains(p.userId)) {
         list.add(
           Padding(
             padding: const EdgeInsets.only(right: 12),
@@ -3627,6 +3918,30 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         ),
         SizedBox(width: isMobile ? 8 : 12),
 
+        // Second Camera (picking hand) Button
+        IconButton(
+          iconSize: isMobile ? 28 : 32,
+          icon: Container(
+            padding: EdgeInsets.all(isMobile ? 10 : 12),
+            decoration: BoxDecoration(
+              color: service.isSecondCameraOn
+                  ? const Color(0xFF8B5CF6)
+                  : const Color(0xFF262438),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.back_hand,
+              color: Colors.white,
+              size: isMobile ? 18 : 22,
+            ),
+          ),
+          tooltip: service.isSecondCameraOn
+              ? 'Turn off second camera'
+              : 'Add a second camera (picking hand)',
+          onPressed: () => _toggleSecondCamera(service),
+        ),
+        SizedBox(width: isMobile ? 8 : 12),
+
         // Screen Share Button
         IconButton(
           iconSize: isMobile ? 28 : 32,
@@ -3737,7 +4052,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                   dropdown,
                   const SizedBox(height: 12),
                 ],
-                buttons,
+                FittedBox(fit: BoxFit.scaleDown, child: buttons),
               ],
             )
           : Row(
