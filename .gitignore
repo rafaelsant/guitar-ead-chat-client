@@ -8,4 +8,6 @@ build/
 .env*
 *.env
 *.properties
+data/
+CLAUDE.md
 

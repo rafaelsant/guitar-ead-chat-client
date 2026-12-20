@@ -17,6 +17,8 @@ dependencies:
   web_socket_channel: any
   provider: any
   cupertino_icons: ^1.0.6
+  encrypt: ^5.0.3
+  url_launcher: ^6.2.0
 
 dev_dependencies:
   flutter_test:
