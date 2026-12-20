@@ -45,14 +45,48 @@ service cloud.firestore {
     match /rooms/{roomId} {
       allow read: if isAuthenticated();
       allow create: if isAuthenticated() && request.resource.data.hostId == request.auth.uid;
+      // Only the host can approve or remove people. Guests may only:
+      //  - add THEMSELVES to allowedUserIds, if the room is open or their
+      //    email is on invitedEmails (invited guests self-admit on join);
+      //  - append one join request to pendingRequests (the lobby);
+      //  - once allowed, update call state (screen share, metronome, presence).
       allow update: if isAuthenticated() && (
         resource.data.hostId == request.auth.uid ||
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pendingRequests', 'allowedUserIds']) ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['allowedUserIds']) &&
+          addsOnlySelfToAllowed() &&
+          (!resource.data.get('inviteOnly', false) || isInvitedEmail())
+        ) ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pendingRequests']) &&
+          appendsOneJoinRequest()
+        ) ||
         (
           request.auth.uid in resource.data.get('allowedUserIds', []) &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pendingRequests', 'allowedUserIds', 'screenShare', 'metronome', 'activeCallParticipants'])
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['screenShare', 'metronome', 'activeCallParticipants'])
         )
       );
+
+      function isInvitedEmail() {
+        let email = request.auth.token.get('email', null);
+        return email != null && email.lower() in resource.data.get('invitedEmails', []);
+      }
+
+      // allowedUserIds keeps every existing entry and gains only the caller's uid.
+      function addsOnlySelfToAllowed() {
+        let before = resource.data.get('allowedUserIds', []);
+        let after = request.resource.data.get('allowedUserIds', []);
+        return after.hasAll(before) &&
+          after.toSet().difference(before.toSet()) == [request.auth.uid].toSet();
+      }
+
+      // pendingRequests keeps every existing entry and gains exactly one.
+      function appendsOneJoinRequest() {
+        let before = resource.data.get('pendingRequests', []);
+        let after = request.resource.data.get('pendingRequests', []);
+        return after.hasAll(before) && after.size() == before.size() + 1;
+      }
+
       allow delete: if isAuthenticated() && resource.data.hostId == request.auth.uid;
 
       // Rules for room secrets (like the AES encryption key)
