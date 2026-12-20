@@ -1,6 +1,6 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
+
+import '../backend/ports.dart';
 
 class UserProfile {
   final String uid;
@@ -22,23 +22,26 @@ class UserProfile {
   }
 }
 
+/// Session state for the signed-in user. Talks to the identity provider and
+/// the user profile store only through their ports, so any provider works.
+/// Without them (Firebase could not start) it runs in mock mode.
 class AuthService extends ChangeNotifier {
-  final FirebaseAuth? _auth;
-  final FirebaseFirestore? _firestore;
+  final IdentityProvider? _identity;
+  final UserRepository? _users;
 
   bool _isMockMode = false;
   UserProfile? _currentUser;
   bool _isLoading = false;
 
-  AuthService({FirebaseAuth? auth, FirebaseFirestore? firestore})
-      : _auth = auth,
-        _firestore = firestore {
-    if (_auth == null || _firestore == null) {
+  AuthService({IdentityProvider? identity, UserRepository? users})
+      : _identity = identity,
+        _users = users {
+    if (_identity == null || _users == null) {
       _isMockMode = true;
       debugPrint("AuthService initialized in Mock Mode.");
     } else {
       // Listen to auth state changes
-      _auth.authStateChanges().listen(_onAuthStateChanged);
+      _identity.authStateChanges().listen(_onAuthStateChanged);
     }
   }
 
@@ -52,22 +55,22 @@ class AuthService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _onAuthStateChanged(User? firebaseUser) async {
-    if (firebaseUser == null) {
+  Future<void> _onAuthStateChanged(AuthUser? user) async {
+    if (user == null) {
       _currentUser = null;
       notifyListeners();
       return;
     }
 
     _currentUser = UserProfile(
-      uid: firebaseUser.uid,
-      displayName: firebaseUser.displayName ?? firebaseUser.email?.split('@').first ?? 'User',
-      email: firebaseUser.email ?? '',
+      uid: user.uid,
+      displayName: user.displayName ?? user.email?.split('@').first ?? 'User',
+      email: user.email ?? '',
     );
     notifyListeners();
   }
 
-  // Sign In / Register using Dev mode (Mock) or Firebase Auth
+  // Sign In / Register using Dev mode (Mock) or the identity provider
   Future<bool> signIn(String email, String password, {String? displayName}) async {
     setLoading(true);
     try {
@@ -83,32 +86,16 @@ class AuthService extends ChangeNotifier {
         return true;
       }
 
-      // Try signing in
-      UserCredential cred;
-      try {
-        cred = await _auth!.signInWithEmailAndPassword(email: email, password: password);
-      } on FirebaseAuthException catch (e) {
-        if (e.code == 'user-not-found' || e.code == 'invalid-credential') {
-          // Register
-          cred = await _auth!.createUserWithEmailAndPassword(email: email, password: password);
-          if (displayName != null) {
-            await cred.user?.updateDisplayName(displayName);
-          }
-        } else {
-          rethrow;
-        }
-      }
+      // Sign in, or register when the account does not exist yet
+      final user = await _identity!
+          .signInOrRegister(email, password, displayName: displayName);
 
-      final user = cred.user;
-      if (user != null) {
-        // Sync with Firestore (LGPD Data Minimization: uid, displayName, email)
-        await _firestore!.collection('users').doc(user.uid).set({
-          'uid': user.uid,
-          'displayName': displayName ?? user.displayName ?? email.split('@').first,
-          'email': email,
-          'lastLogin': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
-      }
+      // Sync the profile (LGPD Data Minimization: uid, displayName, email)
+      await _users!.saveProfile(
+        uid: user.uid,
+        displayName: displayName ?? user.displayName ?? email.split('@').first,
+        email: email,
+      );
       setLoading(false);
       return true;
     } catch (e) {
@@ -123,11 +110,7 @@ class AuthService extends ChangeNotifier {
     if (_isMockMode) {
       return "dev-token-${_currentUser?.uid ?? 'anonymous'}";
     }
-    final user = _auth?.currentUser;
-    if (user != null) {
-      return await user.getIdToken() ?? '';
-    }
-    return '';
+    return await _identity?.getIdToken() ?? '';
   }
 
   // Sign Out
@@ -137,7 +120,7 @@ class AuthService extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    await _auth!.signOut();
+    await _identity!.signOut();
   }
 
   // LGPD right to erasure: delete user auth and firestore profile
@@ -153,14 +136,11 @@ class AuthService extends ChangeNotifier {
         return true;
       }
 
-      // 1. Delete Firestore User Document
-      await _firestore!.collection('users').doc(uid).delete();
+      // 1. Delete the stored profile
+      await _users!.deleteProfile(uid);
 
-      // 2. Delete Auth User Record
-      final user = _auth!.currentUser;
-      if (user != null) {
-        await user.delete();
-      }
+      // 2. Delete the account itself
+      await _identity!.deleteCurrentUser();
 
       _currentUser = null;
       setLoading(false);
