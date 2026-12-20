@@ -3,6 +3,9 @@ import 'package:provider/provider.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'backend/firebase/firebase_backend.dart';
+import 'backend/memory/memory_backend.dart';
+import 'backend/ports.dart';
 import 'firebase_options.dart';
 import 'screens/room_screen.dart';
 import 'services/auth_service.dart';
@@ -14,15 +17,16 @@ void main() async {
   // In Flutter Web, we try initializing Firebase. If configurations are missing, it falls back gracefully to Mock mode.
   // Note: Standard firebase_core packages throw exceptions if project setup hasn't been done.
   // We wrap this in a try-catch to enable instant local developer testing.
-  FirebaseAuth? firebaseAuth;
-  FirebaseFirestore? firebaseFirestore;
+  //
+  // Every provider sits behind the ports in lib/backend/ports.dart. This is the
+  // only place that picks the adapters: Firebase, or in-memory for mock mode.
+  Backend? backend;
 
   try {
     await Firebase.initializeApp(
       options: DefaultFirebaseOptions.currentPlatform,
     );
-    firebaseAuth = FirebaseAuth.instance;
-    firebaseFirestore = FirebaseFirestore.instance;
+    backend = firebaseBackend(FirebaseAuth.instance, FirebaseFirestore.instance);
   } catch (e) {
     debugPrint("Firebase could not be initialized: $e. Falling back to Mock mode.");
   }
@@ -30,10 +34,13 @@ void main() async {
   runApp(
     MultiProvider(
       providers: [
+        // Mock mode keeps the screens' own sample data; the in-memory backend
+        // is only there so the screens always have one to read.
+        Provider<Backend>.value(value: backend ?? memoryBackend()),
         ChangeNotifierProvider(
           create: (_) => AuthService(
-            auth: firebaseAuth,
-            firestore: firebaseFirestore,
+            identity: backend?.identity,
+            users: backend?.users,
           ),
         ),
         ChangeNotifierProvider(

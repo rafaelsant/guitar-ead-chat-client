@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:math';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:provider/provider.dart';
+import '../backend/ports.dart';
 import '../services/auth_service.dart';
 import '../services/webrtc_service.dart';
 import '../services/chat_encryptor.dart';
@@ -26,12 +26,12 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   static const _buildWsUrl = String.fromEnvironment('SERVER_WS_URL');
   final _wsUrlController = TextEditingController(
       text: _buildWsUrl.isNotEmpty ? _buildWsUrl : 'ws://localhost:8080/ws');
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _serverConfigSub;
+  StreamSubscription<String>? _serverConfigSub;
   String _lastAutoWsUrl = '';
   final _invitesController = TextEditingController(); // Comma-separated emails
 
   late AnimationController _pulseController;
-  StreamSubscription<DocumentSnapshot>? _roomSubscription;
+  StreamSubscription<Map<String, dynamic>>? _roomSubscription;
 
   // Pre-join Call Configuration
   String _selectedCallType = 'sfu'; // 'p2p' or 'sfu'
@@ -60,7 +60,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   bool _showHandCamerasTogether = true;
   int _rightPanelTabIndex = 0;
   DateTime _joinTime = DateTime.now();
-  StreamSubscription<QuerySnapshot>? _chatSubscription;
+  StreamSubscription<List<Map<String, dynamic>>>? _chatSubscription;
   List<Map<String, dynamic>> _liveMessages = [];
   final TextEditingController _chatInputController = TextEditingController();
   final ScrollController _chatScrollController = ScrollController();
@@ -69,7 +69,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   Map<String, dynamic>? _editingMessage;
   bool _inviteOnly = true;
   List<Map<String, dynamic>> _scheduledMeetings = [];
-  StreamSubscription<QuerySnapshot>? _meetingsSubscription;
+  StreamSubscription<List<Map<String, dynamic>>>? _meetingsSubscription;
   bool _showCalendarView = true;
   DateTime _calendarFocusedMonth = DateTime.now();
   DateTime _selectedCalendarDay = DateTime.now();
@@ -77,7 +77,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   // Navigation & Multi-Room Layout States
   String _currentView = 'dashboard'; // 'dashboard' or 'room'
   String? _viewingRoomId;
-  Stream<QuerySnapshot>? _roomsStream;
+  Stream<List<Map<String, dynamic>>>? _roomsStream;
   List<Map<String, dynamic>> _mockRooms = [];
   final ValueNotifier<int> _dialogRebuildNotifier = ValueNotifier<int>(0);
 
@@ -87,7 +87,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   List<Map<String, dynamic>> _mockDMs = [];
 
   // Notification States
-  final Map<String, Timestamp> _lastReadAtCache = {};
+  final Map<String, DateTime> _lastReadAtCache = {};
 
   // Screen share Firestore signal: UID of whoever is currently sharing
   String? _firestoreScreenSharerUid;
@@ -97,6 +97,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     {'uid': 'userPage', 'displayName': 'Page', 'email': 'page@guitar.ead'},
     {'uid': 'userJimi', 'displayName': 'Jimi', 'email': 'jimi@guitar.ead'},
   ];
+
+  // Rooms, chat, scheduling, user search and server discovery all go through
+  // these ports; main.dart picks the provider (Firebase today).
+  Backend get _backend => Provider.of<Backend>(context, listen: false);
 
   @override
   void initState() {
@@ -111,21 +115,19 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         'roomId': 'musicians-lounge',
         'name': 'Musicians Lounge',
         'hostId': 'host123',
-        'createdAt': Timestamp.now()
+        'createdAt': DateTime.now()
       },
       {
         'roomId': 'guitar-lessons-101',
         'name': 'Guitar Lessons 101',
         'hostId': 'host456',
-        'createdAt': Timestamp.fromDate(
-            DateTime.now().subtract(const Duration(hours: 1)))
+        'createdAt': DateTime.now().subtract(const Duration(hours: 1))
       },
       {
         'roomId': 'acoustic-jam',
         'name': 'Acoustic Jam Session',
         'hostId': 'host789',
-        'createdAt': Timestamp.fromDate(
-            DateTime.now().subtract(const Duration(hours: 2)))
+        'createdAt': DateTime.now().subtract(const Duration(hours: 2))
       },
     ];
 
@@ -160,7 +162,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     final auth = Provider.of<AuthService>(context, listen: false);
     if (auth.isAuthenticated) {
       if (!auth.isMockMode && _roomsStream == null) {
-        _roomsStream = FirebaseFirestore.instance.collection('rooms').snapshots();
+        _roomsStream = _backend.rooms.watchRooms();
       }
       if (_meetingsSubscription == null) {
         _listenToScheduledMeetings(auth);
@@ -171,19 +173,13 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     }
   }
 
-  // Keeps the server URL field in sync with Firestore config/server.wsUrl,
-  // unless the user has typed their own URL.
+  // Keeps the server URL field in sync with the published server URL
+  // (Firestore config/server.wsUrl), unless the user has typed their own URL.
   void _followServerUrl() {
     _lastAutoWsUrl = _wsUrlController.text;
-    _serverConfigSub = FirebaseFirestore.instance
-        .collection('config')
-        .doc('server')
-        .snapshots()
-        .listen((snap) {
-      final url = snap.data()?['wsUrl'];
-      if (url is String &&
-          url.isNotEmpty &&
-          _wsUrlController.text == _lastAutoWsUrl) {
+    _serverConfigSub =
+        _backend.serverDirectory.watchServerUrl().listen((url) {
+      if (_wsUrlController.text == _lastAutoWsUrl) {
         _wsUrlController.text = url;
         _lastAutoWsUrl = url;
       }
@@ -214,12 +210,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         final roomId = webrtc.roomId;
         webrtc.leave();
         if (roomId != null && !auth.isMockMode) {
-          FirebaseFirestore.instance
-              .collection('rooms')
-              .doc(roomId)
-              .update({
-            'activeCallParticipants': FieldValue.arrayRemove([auth.currentUser!.uid])
-          }).catchError((e) => debugPrint("Error removing activeCallParticipant in dispose: $e"));
+          _backend.rooms
+              .removeActiveCallParticipant(roomId, auth.currentUser!.uid)
+              .catchError((e) => debugPrint("Error removing activeCallParticipant in dispose: $e"));
         }
       }
     } catch (e) {
@@ -258,27 +251,14 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
     final email = auth.currentUser?.email.toLowerCase() ?? '';
     _meetingsSubscription?.cancel();
-    _meetingsSubscription = FirebaseFirestore.instance
-        .collection('meetings')
-        .where(
-          Filter.or(
-            Filter('hostId', isEqualTo: auth.currentUser?.uid),
-            Filter('invitees', arrayContains: email),
-          ),
-        )
-        .snapshots()
-        .listen((snap) {
+    _meetingsSubscription = _backend.meetings
+        .watchMeetingsFor(uid: auth.currentUser?.uid ?? '', email: email)
+        .listen((meetings) {
       if (mounted) {
-        final list = snap.docs.map((doc) {
-          final data = doc.data();
-          data['id'] = doc.id;
-          return data;
-        }).where((data) {
+        final list = meetings.where((data) {
           final ts = data['scheduledTime'];
           DateTime mDate;
-          if (ts is Timestamp) {
-            mDate = ts.toDate();
-          } else if (ts is DateTime) {
+          if (ts is DateTime) {
             mDate = ts;
           } else {
             return false;
@@ -482,16 +462,13 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                         });
                       });
                     } else {
-                      await FirebaseFirestore.instance
-                          .collection('meetings')
-                          .add({
+                      await _backend.meetings.scheduleMeeting({
                         'roomId': targetRoomId,
                         'hostId': auth.currentUser!.uid,
                         'hostName': auth.currentUser!.displayName,
-                        'scheduledTime': Timestamp.fromDate(selectedDateTime),
+                        'scheduledTime': selectedDateTime,
                         'invitees': inviteesList,
                         'color': selectedColor,
-                        'createdAt': FieldValue.serverTimestamp(),
                       });
                     }
                     Navigator.pop(context);
@@ -529,9 +506,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
     final ts = meeting['scheduledTime'];
     DateTime startDateTime;
-    if (ts is Timestamp) {
-      startDateTime = ts.toDate();
-    } else if (ts is DateTime) {
+    if (ts is DateTime) {
       startDateTime = ts;
     } else {
       startDateTime = DateTime.now();
@@ -627,14 +602,13 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
     // Live Firebase Lobby / Access controls
     try {
-      final firestore = FirebaseFirestore.instance;
-      final roomRef = firestore.collection('rooms').doc(roomId);
-      final roomSnap = await roomRef.get();
+      final rooms = _backend.rooms;
+      final roomData = await rooms.getRoom(roomId);
 
       final myUid = auth.currentUser!.uid;
       final myEmail = auth.currentUser!.email;
 
-      if (!roomSnap.exists) {
+      if (roomData == null) {
         // 1. Current user is Host. Create the room document.
         final List<String> invitedList = _invitesController.text
             .split(',')
@@ -645,7 +619,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         final String generatedKey = ChatEncryptor.generateRandomKey();
         _roomSecretKey = generatedKey;
 
-        await roomRef.set({
+        await rooms.createRoom(roomId, {
           'roomId': roomId,
           'name': roomId,
           'hostId': myUid,
@@ -657,20 +631,16 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           'timeLimitMinutes':
               _selectedCallType == 'p2p' ? 120 : _timeLimitMinutes,
           'inviteOnly': _inviteOnly,
-          'createdAt': FieldValue.serverTimestamp(),
         });
 
-        await roomRef.collection('secrets').doc('keys').set({
-          'roomKey': generatedKey,
-          'createdAt': FieldValue.serverTimestamp(),
-        });
+        await rooms.saveRoomKey(roomId, generatedKey);
 
         // Host connects immediately
         await _connectWebSocketSignaling(
             webrtc, wsUrl, roomId, token, username, _selectedCallType);
       } else {
         // 2. Current user is a Guest.
-        final data = roomSnap.data()!;
+        final data = roomData;
         _selectedCallType = data['callType'] ?? 'sfu';
         final hostId = data['hostId'];
         final invitedEmails = List<String>.from(data['invitedEmails'] ?? []);
@@ -698,23 +668,16 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             invitedEmails.contains(myEmail.toLowerCase())) {
           // Self-healing: If current user is host but keys are missing, generate and write keys
           if (myUid == hostId) {
-            final secretRef = roomRef.collection('secrets').doc('keys');
-            final secretSnap = await secretRef.get();
-            if (!secretSnap.exists) {
+            if (await rooms.getRoomKey(roomId) == null) {
               final String generatedKey = ChatEncryptor.generateRandomKey();
               _roomSecretKey = generatedKey;
-              await secretRef.set({
-                'roomKey': generatedKey,
-                'createdAt': FieldValue.serverTimestamp(),
-              });
+              await rooms.saveRoomKey(roomId, generatedKey);
             }
           }
 
           // Invited or already allowed -> Add to allowed if not there, and connect
           if (!allowedUserIds.contains(myUid)) {
-            await roomRef.update({
-              'allowedUserIds': FieldValue.arrayUnion([myUid])
-            });
+            await rooms.addAllowedUser(roomId, myUid);
           }
           await _connectWebSocketSignaling(
               webrtc, wsUrl, roomId, token, username, _selectedCallType);
@@ -725,20 +688,15 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           });
 
           // Write join request to pendingRequests
-          await roomRef.update({
-            'pendingRequests': FieldValue.arrayUnion([
-              {
-                'uid': myUid,
-                'displayName': username,
-                'email': myEmail,
-              }
-            ])
+          await rooms.addJoinRequest(roomId, {
+            'uid': myUid,
+            'displayName': username,
+            'email': myEmail,
           });
 
           // Listen to room updates
-          _roomSubscription = roomRef.snapshots().listen((snap) async {
-            if (!snap.exists) return;
-            final updatedData = snap.data()!;
+          _roomSubscription =
+              rooms.watchRoom(roomId).listen((updatedData) async {
             final updatedAllowed =
                 List<String>.from(updatedData['allowedUserIds'] ?? []);
             final updatedPending =
@@ -793,14 +751,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     final auth = Provider.of<AuthService>(context, listen: false);
     if (!auth.isMockMode && _roomSecretKey == null) {
       try {
-        final secretSnap = await FirebaseFirestore.instance
-            .collection('rooms')
-            .doc(roomId)
-            .collection('secrets')
-            .doc('keys')
-            .get();
-        if (secretSnap.exists) {
-          _roomSecretKey = secretSnap.data()?['roomKey'];
+        final key = await _backend.rooms.getRoomKey(roomId);
+        if (key != null) {
+          _roomSecretKey = key;
         }
       } catch (e) {
         debugPrint("Error fetching room secret key: $e");
@@ -823,9 +776,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
     // Update activeCallParticipants in Firestore and leave start message
     try {
-      await FirebaseFirestore.instance.collection('rooms').doc(roomId).update({
-        'activeCallParticipants': FieldValue.arrayUnion([auth.currentUser!.uid])
-      });
+      await _backend.rooms
+          .addActiveCallParticipant(roomId, auth.currentUser!.uid);
       await _sendSystemCallMessage(roomId, auth);
     } catch (e) {
       debugPrint("Error updating call presence on join: $e");
@@ -839,16 +791,12 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   // Listen to Room snapshot for Lobby dashboard (Host list requests)
   void _listenToRoomState(String roomId) {
     _roomSubscription?.cancel();
-    _roomSubscription = FirebaseFirestore.instance
-        .collection('rooms')
-        .doc(roomId)
-        .snapshots()
-        .listen((snap) {
-      if (snap.exists && mounted) {
+    _roomSubscription = _backend.rooms.watchRoom(roomId).listen((roomData) {
+      if (mounted) {
         final prevShowHistory =
             _firestoreRoomData?['showHistoryToGuests'] ?? true;
         setState(() {
-          _firestoreRoomData = snap.data();
+          _firestoreRoomData = roomData;
         });
 
         // Re-setup guest messages subscription if showHistoryToGuests updates
@@ -891,19 +839,11 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       String uid, String displayName, String email) async {
     if (_firestoreRoomData == null) return;
     final roomId = _firestoreRoomData!['roomId'];
-    final roomRef = FirebaseFirestore.instance.collection('rooms').doc(roomId);
 
-    await FirebaseFirestore.instance.runTransaction((transaction) async {
-      transaction.update(roomRef, {
-        'allowedUserIds': FieldValue.arrayUnion([uid]),
-        'pendingRequests': FieldValue.arrayRemove([
-          {
-            'uid': uid,
-            'displayName': displayName,
-            'email': email,
-          }
-        ]),
-      });
+    await _backend.rooms.acceptJoinRequest(roomId, uid, {
+      'uid': uid,
+      'displayName': displayName,
+      'email': email,
     });
   }
 
@@ -912,16 +852,11 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       String uid, String displayName, String email) async {
     if (_firestoreRoomData == null) return;
     final roomId = _firestoreRoomData!['roomId'];
-    final roomRef = FirebaseFirestore.instance.collection('rooms').doc(roomId);
 
-    await roomRef.update({
-      'pendingRequests': FieldValue.arrayRemove([
-        {
-          'uid': uid,
-          'displayName': displayName,
-          'email': email,
-        }
-      ]),
+    await _backend.rooms.removeJoinRequest(roomId, {
+      'uid': uid,
+      'displayName': displayName,
+      'email': email,
     });
   }
 
@@ -1211,11 +1146,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     }
 
     try {
-      final roomRef =
-          FirebaseFirestore.instance.collection('rooms').doc(roomId);
-      final snap = await roomRef.get();
-      if (snap.exists) {
-        final data = snap.data()!;
+      final rooms = _backend.rooms;
+      final data = await rooms.getRoom(roomId);
+      if (data != null) {
         final myUid = auth.currentUser!.uid;
         final myEmail = auth.currentUser!.email;
         final hostId = data['hostId'];
@@ -1229,15 +1162,12 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             invitedEmails.contains(myEmail.toLowerCase())) {
           // Authorized: add to allowed list if not present
           if (!allowedUserIds.contains(myUid)) {
-            await roomRef.update({
-              'allowedUserIds': FieldValue.arrayUnion([myUid])
-            });
+            await rooms.addAllowedUser(roomId, myUid);
           }
           // Fetch secret key
-          final secretSnap =
-              await roomRef.collection('secrets').doc('keys').get();
-          if (secretSnap.exists) {
-            _roomSecretKey = secretSnap.data()?['roomKey'];
+          final key = await rooms.getRoomKey(roomId);
+          if (key != null) {
+            _roomSecretKey = key;
           }
           _listenToRoomState(roomId);
           _setupChatSubscription(roomId, true);
@@ -1290,25 +1220,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               }
 
               try {
-                final q = query.toLowerCase();
-                final byName = await FirebaseFirestore.instance
-                    .collection('users')
-                    .where('displayName', isGreaterThanOrEqualTo: query)
-                    .where('displayName', isLessThan: '${query}')
-                    .limit(5)
-                    .get();
-                final byEmail = await FirebaseFirestore.instance
-                    .collection('users')
-                    .where('email', isGreaterThanOrEqualTo: q)
-                    .where('email', isLessThan: '$q')
-                    .limit(5)
-                    .get();
+                final found = await _backend.users.searchUsers(query);
 
                 final seen = <String>{};
-                final combined = [
-                  ...byName.docs.map((d) => d.data()),
-                  ...byEmail.docs.map((d) => d.data()),
-                ]
+                final combined = found
                     .where((u) =>
                         u['uid'] != myUid &&
                         seen.add(u['uid'] as String? ?? ''))
@@ -1461,13 +1376,11 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     }
 
     try {
-      final roomRef =
-          FirebaseFirestore.instance.collection('rooms').doc(roomId);
-      final snap = await roomRef.get();
+      final rooms = _backend.rooms;
 
-      if (!snap.exists) {
+      if (await rooms.getRoom(roomId) == null) {
         final key = ChatEncryptor.generateRandomKey();
-        await roomRef.set({
+        await rooms.createRoom(roomId, {
           'roomId': roomId,
           'type': 'dm',
           'hostId': myUid,
@@ -1483,12 +1396,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           'callType': 'p2p',
           'timeLimitMinutes': 120,
           'inviteOnly': true,
-          'createdAt': FieldValue.serverTimestamp(),
         });
-        await roomRef.collection('secrets').doc('keys').set({
-          'roomKey': key,
-          'createdAt': FieldValue.serverTimestamp(),
-        });
+        await rooms.saveRoomKey(roomId, key);
       }
     } catch (e) {
       debugPrint("Error creating DM room: $e");
@@ -1501,37 +1410,14 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     if (auth.isMockMode) return;
     final uid = auth.currentUser?.uid;
     if (uid == null) return;
-    _lastReadAtCache[roomId] = Timestamp.now();
-    await FirebaseFirestore.instance
-        .collection('users')
-        .doc(uid)
-        .collection('roomStates')
-        .doc(roomId)
-        .set({'lastReadAt': FieldValue.serverTimestamp()}, SetOptions(merge: true));
-  }
-
-  Stream<int> _unreadCountStream(String roomId, Timestamp lastReadAt) {
-    return FirebaseFirestore.instance
-        .collection('rooms')
-        .doc(roomId)
-        .collection('messages')
-        .where('timestamp', isGreaterThan: lastReadAt)
-        .snapshots()
-        .map((snap) => snap.size);
+    _lastReadAtCache[roomId] = DateTime.now();
+    await _backend.users.markRoomRead(uid, roomId);
   }
 
   Stream<int> _roomUnreadStream(String roomId, String uid) {
-    return FirebaseFirestore.instance
-        .collection('users')
-        .doc(uid)
-        .collection('roomStates')
-        .doc(roomId)
-        .snapshots()
-        .asyncExpand((stateSnap) {
-          final lastReadAt = stateSnap.data()?['lastReadAt'] as Timestamp? ??
-              Timestamp.fromDate(DateTime(2000));
-          return _unreadCountStream(roomId, lastReadAt);
-        });
+    return _backend.users.watchLastReadAt(uid, roomId).asyncExpand(
+        (lastReadAt) => _backend.chat
+            .watchCountSince(roomId, lastReadAt ?? DateTime(2000)));
   }
 
   Future<void> _startScreenShare(
@@ -1546,15 +1432,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     }
     await webrtc.startScreenShare();
     if (webrtc.isScreenSharing && _viewingRoomId != null) {
-      await FirebaseFirestore.instance
-          .collection('rooms')
-          .doc(_viewingRoomId)
-          .update({
-        'screenShare': {
-          'active': true,
-          'sharerUid': auth.currentUser!.uid,
-        }
-      });
+      await _backend.rooms
+          .setScreenSharer(_viewingRoomId!, auth.currentUser!.uid);
     }
   }
 
@@ -1562,10 +1441,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       WebRTCService webrtc, AuthService auth) async {
     await webrtc.stopScreenShare();
     if (_viewingRoomId != null && !auth.isMockMode) {
-      await FirebaseFirestore.instance
-          .collection('rooms')
-          .doc(_viewingRoomId)
-          .update({'screenShare': FieldValue.delete()});
+      await _backend.rooms.clearScreenSharer(_viewingRoomId!);
     }
     setState(() {
       _firestoreScreenSharerUid = null;
@@ -1648,7 +1524,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
   Widget _buildLiveNotificationsList(BuildContext context, AuthService auth) {
     final uid = auth.currentUser?.uid ?? '';
-    return StreamBuilder<QuerySnapshot>(
+    return StreamBuilder<List<Map<String, dynamic>>>(
       stream: _roomsStream,
       builder: (context, snap) {
         if (!snap.hasData) {
@@ -1657,11 +1533,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           );
         }
 
-        final rooms = snap.data!.docs.map((doc) {
-          final data = doc.data() as Map<String, dynamic>;
-          data['id'] = doc.id;
-          return data;
-        }).where((r) {
+        final rooms = snap.data!.where((r) {
           final isHost = r['hostId'] == uid;
           final isAllowed =
               (r['allowedUserIds'] as List?)?.contains(uid) ?? false;
@@ -2026,7 +1898,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
   Widget _buildLiveRoomsList(
       BuildContext context, WebRTCService webrtc, bool isDrawer) {
-    return StreamBuilder<QuerySnapshot>(
+    return StreamBuilder<List<Map<String, dynamic>>>(
       stream: _roomsStream,
       builder: (context, snap) {
         if (!snap.hasData) {
@@ -2043,7 +1915,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           );
         }
 
-        final docs = snap.data!.docs;
+        final docs = snap.data!;
         if (docs.isEmpty) {
           return const Padding(
             padding: EdgeInsets.symmetric(horizontal: 24, vertical: 8),
@@ -2053,17 +1925,12 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         }
 
         final rooms = docs
-            .map((doc) {
-              final data = doc.data() as Map<String, dynamic>;
-              data['id'] = doc.id;
-              return data;
-            })
             .where((r) => (r['type'] ?? '') != 'dm')
             .toList();
 
         rooms.sort((a, b) {
-          final aTime = a['createdAt'] as Timestamp?;
-          final bTime = b['createdAt'] as Timestamp?;
+          final aTime = a['createdAt'] as DateTime?;
+          final bTime = b['createdAt'] as DateTime?;
           if (aTime == null && bTime == null) return 0;
           if (aTime == null) return 1;
           if (bTime == null) return -1;
@@ -2184,7 +2051,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
   Widget _buildLiveDMsList(
       AuthService auth, WebRTCService webrtc, bool isDrawer) {
-    return StreamBuilder<QuerySnapshot>(
+    return StreamBuilder<List<Map<String, dynamic>>>(
       stream: _roomsStream,
       builder: (context, snap) {
         if (!snap.hasData) {
@@ -2200,12 +2067,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           );
         }
         final myUid = auth.currentUser!.uid;
-        final dms = snap.data!.docs
-            .map((doc) {
-              final data = doc.data() as Map<String, dynamic>;
-              data['id'] = doc.id;
-              return data;
-            })
+        final dms = snap.data!
             .where((r) =>
                 r['type'] == 'dm' &&
                 ((r['allowedUserIds'] as List?)?.contains(myUid) ?? false))
@@ -4263,9 +4125,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
                   final ts = meeting['scheduledTime'];
                   DateTime dateTime;
-                  if (ts is Timestamp) {
-                    dateTime = ts.toDate();
-                  } else if (ts is DateTime) {
+                  if (ts is DateTime) {
                     dateTime = ts;
                   } else {
                     dateTime = DateTime.now();
@@ -4529,9 +4389,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             final dayMeetings = _scheduledMeetings.where((m) {
               final ts = m['scheduledTime'];
               DateTime mDate;
-              if (ts is Timestamp) {
-                mDate = ts.toDate();
-              } else if (ts is DateTime) {
+              if (ts is DateTime) {
                 mDate = ts;
               } else {
                 return false;
@@ -4825,17 +4683,13 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                                     });
                                   });
                                 } else {
-                                  await FirebaseFirestore.instance
-                                      .collection('meetings')
-                                      .add({
+                                  await _backend.meetings.scheduleMeeting({
                                     'roomId': targetRoomId,
                                     'hostId': auth.currentUser!.uid,
                                     'hostName': auth.currentUser!.displayName,
-                                    'scheduledTime':
-                                        Timestamp.fromDate(selectedDateTime),
+                                    'scheduledTime': selectedDateTime,
                                     'invitees': inviteesList,
                                     'color': selectedColor,
-                                    'createdAt': FieldValue.serverTimestamp(),
                                   });
                                 }
                                 Navigator.pop(context);
@@ -4877,9 +4731,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     final dayMeetings = _scheduledMeetings.where((m) {
       final ts = m['scheduledTime'];
       DateTime mDate;
-      if (ts is Timestamp) {
-        mDate = ts.toDate();
-      } else if (ts is DateTime) {
+      if (ts is DateTime) {
         mDate = ts;
       } else {
         return false;
@@ -4917,9 +4769,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
         final ts = meeting['scheduledTime'];
         DateTime dateTime;
-        if (ts is Timestamp) {
-          dateTime = ts.toDate();
-        } else if (ts is DateTime) {
+        if (ts is DateTime) {
           dateTime = ts;
         } else {
           dateTime = DateTime.now();
@@ -5468,7 +5318,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                     .currentUser
                     ?.uid ??
                 'mockHost',
-            'createdAt': Timestamp.now(),
+            'createdAt': DateTime.now(),
           });
         });
       }
@@ -5478,28 +5328,12 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   void _setupChatSubscription(String roomId, bool showHistory) {
     _chatSubscription?.cancel();
 
-    var query = FirebaseFirestore.instance
-        .collection('rooms')
-        .doc(roomId)
-        .collection('messages');
-
-    Query<Map<String, dynamic>> finalQuery;
-    if (showHistory) {
-      finalQuery = query.orderBy('timestamp', descending: false);
-    } else {
-      finalQuery = query
-          .where('timestamp', isGreaterThanOrEqualTo: _joinTime)
-          .orderBy('timestamp', descending: false);
-    }
-
-    _chatSubscription = finalQuery.snapshots().listen((snap) {
+    _chatSubscription = _backend.chat
+        .watchMessages(roomId, since: showHistory ? null : _joinTime)
+        .listen((messages) {
       if (mounted) {
         setState(() {
-          _liveMessages = snap.docs.map((doc) {
-            final data = doc.data();
-            data['id'] = doc.id;
-            return data;
-          }).toList();
+          _liveMessages = messages;
         });
         _scrollToBottom();
       }
@@ -5552,12 +5386,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             ChatEncryptor.encrypt(msgPayload, _roomSecretKey ?? '');
 
         try {
-          await FirebaseFirestore.instance
-              .collection('rooms')
-              .doc(roomId)
-              .collection('messages')
-              .doc(msgId)
-              .update({
+          await _backend.chat.updateMessage(roomId, msgId, {
             'encryptedData': encryptedData,
           });
         } catch (e) {
@@ -5604,15 +5433,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
       final List<String> mentionedNames = _parseMentionNames(text);
 
-      await FirebaseFirestore.instance
-          .collection('rooms')
-          .doc(roomId)
-          .collection('messages')
-          .add({
+      await _backend.chat.sendMessage(roomId, {
         'senderId': auth.currentUser!.uid,
         'senderName': auth.currentUser!.displayName,
         'encryptedData': encryptedData,
-        'timestamp': FieldValue.serverTimestamp(),
         if (mentionedNames.isNotEmpty) 'mentionedNames': mentionedNames,
       });
     }
@@ -5709,10 +5533,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                   onChanged: (val) async {
                     final roomId = webrtc.roomId;
                     if (roomId != null) {
-                      await FirebaseFirestore.instance
-                          .collection('rooms')
-                          .doc(roomId)
-                          .update({'showHistoryToGuests': val});
+                      await _backend.rooms
+                          .setShowHistoryToGuests(roomId, val);
                     }
                   },
                 ),
@@ -5743,9 +5565,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                     final dynamic ts = msg['timestamp'];
 
                     DateTime timestamp;
-                    if (ts is Timestamp) {
-                      timestamp = ts.toDate();
-                    } else if (ts is DateTime) {
+                    if (ts is DateTime) {
                       timestamp = ts;
                     } else {
                       timestamp = DateTime.now();
@@ -6229,12 +6049,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       final roomId = _viewingRoomId;
       if (roomId == null) return;
       try {
-        await FirebaseFirestore.instance
-            .collection('rooms')
-            .doc(roomId)
-            .collection('messages')
-            .doc(messageId)
-            .delete();
+        await _backend.chat.deleteMessage(roomId, messageId);
       } catch (e) {
         debugPrint("Error deleting message: $e");
       }
@@ -6303,15 +6118,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   Future<void> _sendSystemCallMessage(String roomId, AuthService auth) async {
     if (auth.isMockMode) return;
     try {
-      await FirebaseFirestore.instance
-          .collection('rooms')
-          .doc(roomId)
-          .collection('messages')
-          .add({
+      await _backend.chat.sendMessage(roomId, {
         'senderId': auth.currentUser!.uid,
         'senderName': 'System',
         'text': '${auth.currentUser!.displayName} started a video call',
-        'timestamp': FieldValue.serverTimestamp(),
         'type': 'system',
       });
     } catch (e) {
@@ -6329,12 +6139,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     if (roomId != null) {
       if (!auth.isMockMode) {
         try {
-          await FirebaseFirestore.instance
-              .collection('rooms')
-              .doc(roomId)
-              .update({
-            'activeCallParticipants': FieldValue.arrayRemove([auth.currentUser!.uid])
-          });
+          await _backend.rooms
+              .removeActiveCallParticipant(roomId, auth.currentUser!.uid);
         } catch (e) {
           debugPrint("Error removing from activeCallParticipants: $e");
         }
