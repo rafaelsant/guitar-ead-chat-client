@@ -65,7 +65,7 @@ class WebRTCService extends ChangeNotifier {
   MediaStream? _localStream;
   RTCVideoRenderer? _localRenderer;
   Future<void>? _localStreamFuture;
-  
+
   bool _isConnected = false;
   bool _isJoined = false;
   bool _isMuted = false;
@@ -74,10 +74,11 @@ class WebRTCService extends ChangeNotifier {
   String? _roomId;
   String? _callType; // "p2p" or "sfu"
   String? _myUserId;
-  
+
   // P2P 1:1 partner tracking
   String? _p2pPartnerId;
   String? _p2pPartnerName;
+  String? _p2pCameraStreamId;
 
   // Selected hardware config
   String? _selectedAudioInputId;
@@ -89,21 +90,27 @@ class WebRTCService extends ChangeNotifier {
 
   // Track metadata mapping sent by the server: TrackID -> (UserID, Username)
   final Map<String, Map<String, String>> _trackMetadata = {};
-  
+
   // Active remote participants
   final List<RemoteParticipant> _remoteParticipants = [];
   final List<RTCIceCandidate> _queuedCandidates = [];
+
+  // Screen share state
+  MediaStream? _screenStream;
+  RTCVideoRenderer? _screenRenderer;
 
   bool get isConnected => _isConnected;
   bool get isJoined => _isJoined;
   bool get isMuted => _isMuted;
   bool get isCameraOn => _isCameraOn;
   bool get noiseSuppressionEnabled => _noiseSuppressionEnabled;
+  bool get isScreenSharing => _screenStream != null;
   String? get roomId => _roomId;
   String? get callType => _callType;
   List<RemoteParticipant> get remoteParticipants => _remoteParticipants;
   MediaStream? get localStream => _localStream;
   RTCVideoRenderer? get localRenderer => _localRenderer;
+  RTCVideoRenderer? get screenRenderer => _screenRenderer;
   List<MediaDeviceInfo> get audioDevices => _audioDevices;
   String? get selectedAudioInputId => _selectedAudioInputId;
   List<ChatMessage> get mockMessages => _mockMessages;
@@ -136,9 +143,9 @@ class WebRTCService extends ChangeNotifier {
 
   // Connect to Go backend signaling socket
   Future<void> connect(
-    String wsUrl, 
-    String roomId, 
-    String token, 
+    String wsUrl,
+    String roomId,
+    String token,
     String username, {
     required String callType,
     int maxParticipants = 4,
@@ -200,7 +207,8 @@ class WebRTCService extends ChangeNotifier {
         _isJoined = true;
         _myUserId = payload['userId'];
         _callType = payload['callType'];
-        debugPrint("Joined successfully. UID: $_myUserId, CallType: $_callType");
+        debugPrint(
+            "Joined successfully. UID: $_myUserId, CallType: $_callType");
         notifyListeners();
 
         // 1. Initialize local preview renderer
@@ -255,7 +263,8 @@ class WebRTCService extends ChangeNotifier {
           if (senderUserId != null) {
             _p2pPartnerId = senderUserId;
           }
-          await _initializeP2PPeerConnection(_p2pPartnerId ?? 'partner', isOfferer: false);
+          await _initializeP2PPeerConnection(_p2pPartnerId ?? 'partner',
+              isOfferer: false);
         }
 
         if (_peerConnection == null) return;
@@ -264,7 +273,7 @@ class WebRTCService extends ChangeNotifier {
         );
         final answer = await _peerConnection!.createAnswer({});
         await _peerConnection!.setLocalDescription(answer);
-        
+
         // Send Answer back
         if (_callType == 'p2p') {
           _channel!.sink.add(jsonEncode({
@@ -301,7 +310,8 @@ class WebRTCService extends ChangeNotifier {
           await _peerConnection!.addCandidate(candidate);
         } else {
           _queuedCandidates.add(candidate);
-          debugPrint("Queued ICE candidate because PeerConnection is not ready.");
+          debugPrint(
+              "Queued ICE candidate because PeerConnection is not ready.");
         }
         break;
 
@@ -325,12 +335,15 @@ class WebRTCService extends ChangeNotifier {
         break;
 
       case 'chat':
-        final String messageId = payload['id'] ?? DateTime.now().microsecondsSinceEpoch.toString();
+        final String messageId =
+            payload['id'] ?? DateTime.now().microsecondsSinceEpoch.toString();
         final String senderId = payload['senderId'];
         final String senderName = payload['senderName'];
         final String? encryptedData = payload['encryptedData'];
         final timestampStr = payload['timestamp'];
-        final timestamp = timestampStr != null ? DateTime.parse(timestampStr) : DateTime.now();
+        final timestamp = timestampStr != null
+            ? DateTime.parse(timestampStr)
+            : DateTime.now();
 
         String text = '';
         String? replyToId;
@@ -350,7 +363,8 @@ class WebRTCService extends ChangeNotifier {
           text = payload['text'] ?? '';
         }
 
-        final existingIndex = _mockMessages.indexWhere((m) => m.id == messageId);
+        final existingIndex =
+            _mockMessages.indexWhere((m) => m.id == messageId);
         final newMessage = ChatMessage(
           id: messageId,
           senderId: senderId,
@@ -380,7 +394,8 @@ class WebRTCService extends ChangeNotifier {
   }
 
   // Send a chat message over signaling WebSocket (mock fallback)
-  void sendMockChatMessage(String text, {String? replyToId, String? replyToSenderName, String? replyToText}) {
+  void sendMockChatMessage(String text,
+      {String? replyToId, String? replyToSenderName, String? replyToText}) {
     if (_channel == null || _myUserId == null || _roomId == null) return;
     final String roomKey = ChatEncryptor.deriveKeyFromRoomId(_roomId!);
     final String messageId = DateTime.now().microsecondsSinceEpoch.toString();
@@ -432,7 +447,8 @@ class WebRTCService extends ChangeNotifier {
     final Map<String, dynamic> msgPayload = {
       'text': newText,
       if (original.replyToId != null) 'replyToId': original.replyToId,
-      if (original.replyToSenderName != null) 'replyToSenderName': original.replyToSenderName,
+      if (original.replyToSenderName != null)
+        'replyToSenderName': original.replyToSenderName,
       if (original.replyToText != null) 'replyToText': original.replyToText,
       'isEdited': true,
     };
@@ -482,6 +498,72 @@ class WebRTCService extends ChangeNotifier {
     notifyListeners();
   }
 
+  // Start capturing the screen and add it to the peer connection
+  Future<void> startScreenShare() async {
+    try {
+      _screenStream = await navigator.mediaDevices
+          .getDisplayMedia({'video': true, 'audio': false});
+      _screenRenderer = RTCVideoRenderer();
+      await _screenRenderer!.initialize();
+      _screenRenderer!.srcObject = _screenStream;
+
+      if (_peerConnection != null &&
+          _screenStream!.getVideoTracks().isNotEmpty) {
+        final track = _screenStream!.getVideoTracks().first;
+        await _peerConnection!.addTrack(track, _screenStream!);
+        // Trigger renegotiation
+        final offer = await _peerConnection!.createOffer({});
+        await _peerConnection!.setLocalDescription(offer);
+        if (_callType == 'p2p') {
+          _channel?.sink.add(jsonEncode({
+            'type': 'offer',
+            'payload': {
+              'sdp': offer.sdp,
+              'targetUserId': _p2pPartnerId,
+            }
+          }));
+        } else {
+          _channel?.sink.add(jsonEncode({
+            'type': 'offer',
+            'payload': {'sdp': offer.sdp}
+          }));
+        }
+      }
+
+      // Auto-stop when user clicks browser's "Stop sharing" button
+      _screenStream!.getVideoTracks().first.onEnded = stopScreenShare;
+
+      notifyListeners();
+    } catch (e) {
+      debugPrint("Screen share failed: $e");
+      _screenStream = null;
+    }
+  }
+
+  // Stop screen sharing and clean up
+  Future<void> stopScreenShare() async {
+    if (_screenStream == null) return;
+    _screenStream!.getTracks().forEach((t) => t.stop());
+    _screenStream = null;
+    if (_screenRenderer != null) {
+      _screenRenderer!.srcObject = null;
+      await _screenRenderer!.dispose();
+      _screenRenderer = null;
+    }
+    notifyListeners();
+  }
+
+  // Remove the screen-share participant for a given sharer UID
+  void removeScreenParticipant(String sharerUid) {
+    final screenId = '${sharerUid}_screen';
+    final index = _remoteParticipants.indexWhere((p) => p.userId == screenId);
+    if (index != -1) {
+      final p = _remoteParticipants.removeAt(index);
+      p.dispose();
+      notifyListeners();
+    }
+  }
+
   // Set up local MediaStream containing raw audio and ideal video
   Future<void> _acquireLocalStream() async {
     final Map<String, dynamic> mediaConstraints = {
@@ -490,7 +572,8 @@ class WebRTCService extends ChangeNotifier {
         'autoGainControl': false,
         'echoCancellation': false,
         'channelCount': 2,
-        if (_selectedAudioInputId != null && _selectedAudioInputId!.isNotEmpty) 'deviceId': _selectedAudioInputId,
+        if (_selectedAudioInputId != null && _selectedAudioInputId!.isNotEmpty)
+          'deviceId': _selectedAudioInputId,
       },
       'video': {
         'facingMode': 'user',
@@ -501,44 +584,53 @@ class WebRTCService extends ChangeNotifier {
     };
 
     try {
-      _localStream = await navigator.mediaDevices.getUserMedia(mediaConstraints);
+      _localStream =
+          await navigator.mediaDevices.getUserMedia(mediaConstraints);
       _localRenderer!.srcObject = _localStream;
       notifyListeners();
     } catch (e) {
-      debugPrint("Camera/Microphone capture failed with ideal constraints: $e. Retrying with fallback constraints...");
+      debugPrint(
+          "Camera/Microphone capture failed with ideal constraints: $e. Retrying with fallback constraints...");
       try {
         final Map<String, dynamic> fallbackConstraints = {
           'audio': {
             'noiseSuppression': _noiseSuppressionEnabled,
             'autoGainControl': false,
             'echoCancellation': false,
-            if (_selectedAudioInputId != null && _selectedAudioInputId!.isNotEmpty) 'deviceId': _selectedAudioInputId,
+            if (_selectedAudioInputId != null &&
+                _selectedAudioInputId!.isNotEmpty)
+              'deviceId': _selectedAudioInputId,
           },
           'video': {
             'facingMode': 'user',
           },
         };
-        _localStream = await navigator.mediaDevices.getUserMedia(fallbackConstraints);
+        _localStream =
+            await navigator.mediaDevices.getUserMedia(fallbackConstraints);
         _localRenderer!.srcObject = _localStream;
         notifyListeners();
       } catch (e2) {
-        debugPrint("Fallback media capture also failed: $e2. Retrying with default audio and video constraints...");
+        debugPrint(
+            "Fallback media capture also failed: $e2. Retrying with default audio and video constraints...");
         try {
           final Map<String, dynamic> defaultConstraints = {
             'audio': true,
             'video': true,
           };
-          _localStream = await navigator.mediaDevices.getUserMedia(defaultConstraints);
+          _localStream =
+              await navigator.mediaDevices.getUserMedia(defaultConstraints);
           _localRenderer!.srcObject = _localStream;
           notifyListeners();
         } catch (e3) {
-          debugPrint("Default audio/video capture failed: $e3. Retrying with audio-only...");
+          debugPrint(
+              "Default audio/video capture failed: $e3. Retrying with audio-only...");
           try {
             final Map<String, dynamic> audioOnlyConstraints = {
               'audio': true,
               'video': false,
             };
-            _localStream = await navigator.mediaDevices.getUserMedia(audioOnlyConstraints);
+            _localStream =
+                await navigator.mediaDevices.getUserMedia(audioOnlyConstraints);
             _localRenderer!.srcObject = _localStream;
             notifyListeners();
           } catch (e4) {
@@ -566,7 +658,8 @@ class WebRTCService extends ChangeNotifier {
     };
 
     try {
-      final newStream = await navigator.mediaDevices.getUserMedia(audioConstraints);
+      final newStream =
+          await navigator.mediaDevices.getUserMedia(audioConstraints);
       if (newStream.getAudioTracks().isEmpty) {
         debugPrint("No audio tracks found in new stream.");
         return;
@@ -621,7 +714,6 @@ class WebRTCService extends ChangeNotifier {
     }
 
     _peerConnection!.onIceCandidate = (candidate) {
-      if (candidate == null) return;
       _channel!.sink.add(jsonEncode({
         'type': 'candidate',
         'payload': {
@@ -644,9 +736,30 @@ class WebRTCService extends ChangeNotifier {
       final String username = metadata?['username'] ?? 'User ($userId)';
 
       // Check if participant already exists in room, and merge track (audio+video)
-      final existingIndex = _remoteParticipants.indexWhere((p) => p.userId == userId);
+      final existingIndex =
+          _remoteParticipants.indexWhere((p) => p.userId == userId);
 
       if (existingIndex != -1) {
+        // A second video track from this user is their screen share
+        if (event.track.kind == 'video') {
+          final screenId = '${userId}_screen';
+          final screenExists =
+              _remoteParticipants.any((p) => p.userId == screenId);
+          if (!screenExists) {
+            final screenRenderer = RTCVideoRenderer();
+            await screenRenderer.initialize();
+            screenRenderer.srcObject = stream;
+            _remoteParticipants.add(RemoteParticipant(
+              userId: screenId,
+              username: username,
+              trackId: trackId,
+              stream: stream,
+              renderer: screenRenderer,
+            ));
+            notifyListeners();
+            return;
+          }
+        }
         final existing = _remoteParticipants[existingIndex];
         existing.stream.addTrack(event.track);
         existing.renderer.srcObject = null;
@@ -679,10 +792,12 @@ class WebRTCService extends ChangeNotifier {
   }
 
   // Initialize P2P connection (media goes directly to the peer)
-  Future<void> _initializeP2PPeerConnection(String targetUserId, {required bool isOfferer}) async {
+  Future<void> _initializeP2PPeerConnection(String targetUserId,
+      {required bool isOfferer}) async {
     if (_peerConnection != null) return; // Already initialized
 
-    debugPrint("Initializing P2P connection with: $targetUserId. Offerer: $isOfferer");
+    debugPrint(
+        "Initializing P2P connection with: $targetUserId. Offerer: $isOfferer");
 
     final Map<String, dynamic> config = {
       'iceServers': [
@@ -700,7 +815,6 @@ class WebRTCService extends ChangeNotifier {
     }
 
     _peerConnection!.onIceCandidate = (candidate) {
-      if (candidate == null) return;
       _channel!.sink.add(jsonEncode({
         'type': 'candidate',
         'payload': {
@@ -718,29 +832,64 @@ class WebRTCService extends ChangeNotifier {
       if (event.streams.isEmpty) return;
       final MediaStream stream = event.streams.first;
 
-      final existingIndex = _remoteParticipants.indexWhere((p) => p.userId == targetUserId);
+      // Set the camera stream ID on the first track/stream we receive
+      _p2pCameraStreamId ??= stream.id;
 
-      if (existingIndex != -1) {
-        final existing = _remoteParticipants[existingIndex];
-        existing.stream.addTrack(event.track);
-        existing.renderer.srcObject = null;
-        existing.renderer.srcObject = existing.stream;
-        notifyListeners();
+      final bool isScreenShare = stream.id != _p2pCameraStreamId && event.track.kind == 'video';
+
+      if (isScreenShare) {
+        final screenId = '${targetUserId}_screen';
+        final screenExists =
+            _remoteParticipants.any((p) => p.userId == screenId);
+        if (!screenExists) {
+          final screenRenderer = RTCVideoRenderer();
+          await screenRenderer.initialize();
+          screenRenderer.srcObject = stream;
+          _remoteParticipants.add(RemoteParticipant(
+            userId: screenId,
+            username: _p2pPartnerName ?? 'Partner',
+            trackId: event.track.id ?? '${targetUserId}_screen_track',
+            stream: stream,
+            renderer: screenRenderer,
+          ));
+          notifyListeners();
+        } else {
+          final screenIdx =
+              _remoteParticipants.indexWhere((p) => p.userId == screenId);
+          if (screenIdx != -1) {
+            final existingScreen = _remoteParticipants[screenIdx];
+            existingScreen.stream.addTrack(event.track);
+            existingScreen.renderer.srcObject = null;
+            existingScreen.renderer.srcObject = existingScreen.stream;
+            notifyListeners();
+          }
+        }
       } else {
-        final renderer = RTCVideoRenderer();
-        await renderer.initialize();
-        renderer.srcObject = stream;
+        final existingIndex =
+            _remoteParticipants.indexWhere((p) => p.userId == targetUserId);
 
-        final newParticipant = RemoteParticipant(
-          userId: targetUserId,
-          username: _p2pPartnerName ?? 'Partner',
-          trackId: event.track.id ?? 'p2p_track',
-          stream: stream,
-          renderer: renderer,
-        );
+        if (existingIndex != -1) {
+          final existing = _remoteParticipants[existingIndex];
+          existing.stream.addTrack(event.track);
+          existing.renderer.srcObject = null;
+          existing.renderer.srcObject = existing.stream;
+          notifyListeners();
+        } else {
+          final renderer = RTCVideoRenderer();
+          await renderer.initialize();
+          renderer.srcObject = stream;
 
-        _remoteParticipants.add(newParticipant);
-        notifyListeners();
+          final newParticipant = RemoteParticipant(
+            userId: targetUserId,
+            username: _p2pPartnerName ?? 'Partner',
+            trackId: event.track.id ?? 'p2p_track',
+            stream: stream,
+            renderer: renderer,
+          );
+
+          _remoteParticipants.add(newParticipant);
+          notifyListeners();
+        }
       }
     };
 
@@ -790,14 +939,22 @@ class WebRTCService extends ChangeNotifier {
     }
   }
 
-  // Helper to remove participant
+  // Helper to remove participant (and their screen share if present)
   void _removeParticipantByUserId(String userId) {
+    bool changed = false;
     final int index = _remoteParticipants.indexWhere((p) => p.userId == userId);
     if (index != -1) {
-      final p = _remoteParticipants.removeAt(index);
-      p.dispose();
-      notifyListeners();
+      _remoteParticipants.removeAt(index).dispose();
+      changed = true;
     }
+    final screenId = '${userId}_screen';
+    final int screenIndex =
+        _remoteParticipants.indexWhere((p) => p.userId == screenId);
+    if (screenIndex != -1) {
+      _remoteParticipants.removeAt(screenIndex).dispose();
+      changed = true;
+    }
+    if (changed) notifyListeners();
   }
 
   void _cleanupPeerConnectionOnly() {
@@ -848,6 +1005,7 @@ class WebRTCService extends ChangeNotifier {
     _mockMessages.clear();
     _p2pPartnerId = null;
     _p2pPartnerName = null;
+    _p2pCameraStreamId = null;
     _queuedCandidates.clear();
     _localStreamFuture = null;
 
@@ -868,13 +1026,23 @@ class WebRTCService extends ChangeNotifier {
       _localRenderer = null;
     }
 
+    if (_screenStream != null) {
+      _screenStream!.getTracks().forEach((t) => t.stop());
+      _screenStream = null;
+    }
+    if (_screenRenderer != null) {
+      _screenRenderer!.srcObject = null;
+      _screenRenderer!.dispose();
+      _screenRenderer = null;
+    }
+
     _cleanupPeerConnectionOnly();
 
     if (_channel != null) {
       _channel!.sink.close();
       _channel = null;
     }
-    
+
     notifyListeners();
   }
 }

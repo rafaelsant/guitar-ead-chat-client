@@ -556,3 +556,45 @@ This auto-deletes expired file messages. A Cloud Function (`onDocumentDeleted`) 
 6. **TTL cleanup**: Wait for Firestore TTL to delete the message (or manually delete it). Confirm the Cloud Function deletes the corresponding Storage file.
 7. **Access control**: Attempt to fetch a file URL for a room you are not a member of. Confirm Firebase Storage returns a 403.
 8. **Mock mode**: Confirm paperclip button is visible but shows "not available in dev mode" snackbar with no crash.
+
+---
+
+---
+
+# Iteration 7 — WebRTC, Permissions, and Call UX Presence Fixes
+
+## Goals
+
+1. **Fix startup Firestore permission errors** and restore notifications.
+2. **Fix WebRTC screen sharing in P2P mode** (renegotiation offer routing and separate stream/tile rendering).
+3. **Direct Call Joining**: Join calls directly from chat views without the configurations popup.
+4. **Active Call Presence (Pulsing Green Dot)**: Show who is in a call in the sidebar and chat header.
+5. **Inline System Messages**: Post a call start message in the chat with a "Join" button.
+6. **Call Waiting Placeholder**: Render a placeholder card in the video grid when alone in a call.
+
+## Proposed Changes
+
+### 1. Firestore Rules (`firebase/firestore.rules`)
+Update `/rooms/{roomId}` update rules to allow members in `allowedUserIds` to modify transient/session-related fields: `screenShare`, `metronome`, and `activeCallParticipants`.
+
+### 2. WebRTC Service (`lib/services/webrtc_service.dart`)
+- **P2P screen share offer**: In `startScreenShare()`, route the renegotiation offer to the specific peer (`_p2pPartnerId`) when in P2P mode.
+- **P2P screen share render**: In `onTrack` for P2P mode, check if the incoming track is video and if a participant already exists. If so, add it as a screen share participant (`${targetUserId}_screen`) rather than adding it to the existing camera participant stream.
+
+### 3. Room Screen UI & Lobby State (`lib/screens/room_screen.dart`)
+- **Move _roomsStream**: Initialize `_roomsStream` in `didChangeDependencies()` rather than `initState()` to ensure authentication is loaded first.
+- **Direct Joining**: In `_buildChannelChatView()`, make the "Join Call" button call `_handleJoinCall()` directly.
+- **activeCallParticipants logic**: Update the array in Firestore when joining or leaving a call, and post an unencrypted system message to the chat.
+- **Sidebar pulsing dots**: Pass the room data map to sidebar tiles and render a pulsing green dot if `activeCallParticipants` is not empty.
+- **Inline system message rendering**: In `_buildChatPanel`, render system messages inline with a "Join" button next to call start alerts.
+- **Call Waiting Placeholder**: Add a custom placeholder tile to the grid when `remoteParticipants.isEmpty`.
+
+## Verification Plan
+
+1. **Verify Startup**: Confirm no permission errors are thrown on app load.
+2. **Verify Notifications & Rooms List**: Check that room updates and badges flow normally.
+3. **Verify Direct Join**: Click "Join Call" and verify immediate connection.
+4. **Verify Call Presence**: Verify green dots in the sidebar for active calls, header call status, and system message alerts.
+5. **Verify Waiting Placeholder**: Join call alone and verify the copy-link helper card is rendered next to your camera feed.
+6. **Verify P2P Screen Share**: Share screen in P2P call and verify separate tile rendering.
+7. **Static Checks & Tests**: Run `flutter analyze` and `flutter test`.
