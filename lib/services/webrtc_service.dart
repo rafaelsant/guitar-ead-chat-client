@@ -59,6 +59,63 @@ class RemoteParticipant {
   }
 }
 
+/// STUN/TURN settings for a peer connection.
+///
+/// The Go server sends these in the `joined` message (`iceServers`,
+/// `iceTransportPolicy`) so a TURN relay can be added or rotated without
+/// rebuilding the app. Users on strict networks (school/company Wi-Fi, mobile
+/// carriers with symmetric NAT, UDP blocked) can only connect through TURN.
+class IceConfig {
+  static const List<Map<String, dynamic>> defaultIceServers = [
+    {'urls': 'stun:stun.l.google.com:19302'}
+  ];
+
+  final List<Map<String, dynamic>> iceServers;
+
+  /// 'all' (default) or 'relay' (force TURN, used to test the relay).
+  final String iceTransportPolicy;
+
+  const IceConfig({
+    this.iceServers = defaultIceServers,
+    this.iceTransportPolicy = 'all',
+  });
+
+  /// Reads the ICE settings from a `joined` payload. Falls back to the
+  /// public STUN server when the server is older and sends none.
+  factory IceConfig.fromJoinedPayload(dynamic payload) {
+    final servers = <Map<String, dynamic>>[];
+    final raw = payload is Map ? payload['iceServers'] : null;
+    if (raw is List) {
+      for (final entry in raw) {
+        if (entry is! Map || entry['urls'] == null) continue;
+        final urls = entry['urls'];
+        final server = <String, dynamic>{
+          'urls': urls is List ? urls.map((u) => u.toString()).toList() : urls.toString(),
+        };
+        if (entry['username'] != null) server['username'] = entry['username'].toString();
+        if (entry['credential'] != null) server['credential'] = entry['credential'].toString();
+        servers.add(server);
+      }
+    }
+    final policy = payload is Map ? payload['iceTransportPolicy'] : null;
+    return IceConfig(
+      iceServers: servers.isEmpty ? defaultIceServers : servers,
+      iceTransportPolicy: policy == 'relay' ? 'relay' : 'all',
+    );
+  }
+
+  bool get hasTurn => iceServers.any((s) {
+        final urls = s['urls'];
+        final list = urls is List ? urls : [urls];
+        return list.any((u) => u.toString().startsWith('turn'));
+      });
+
+  Map<String, dynamic> toRtcConfiguration() => {
+        'iceServers': iceServers,
+        'iceTransportPolicy': iceTransportPolicy,
+      };
+}
+
 class WebRTCService extends ChangeNotifier {
   WebSocketChannel? _channel;
   RTCPeerConnection? _peerConnection;
@@ -74,6 +131,7 @@ class WebRTCService extends ChangeNotifier {
   String? _roomId;
   String? _callType; // "p2p" or "sfu"
   String? _myUserId;
+  IceConfig _iceConfig = const IceConfig();
 
   // P2P 1:1 partner tracking
   String? _p2pPartnerId;
@@ -207,8 +265,10 @@ class WebRTCService extends ChangeNotifier {
         _isJoined = true;
         _myUserId = payload['userId'];
         _callType = payload['callType'];
+        _iceConfig = IceConfig.fromJoinedPayload(payload);
         debugPrint(
-            "Joined successfully. UID: $_myUserId, CallType: $_callType");
+            "Joined successfully. UID: $_myUserId, CallType: $_callType, "
+            "TURN: ${_iceConfig.hasTurn}, ICE policy: ${_iceConfig.iceTransportPolicy}");
         notifyListeners();
 
         // 1. Initialize local preview renderer
@@ -698,13 +758,8 @@ class WebRTCService extends ChangeNotifier {
 
   // Initialize standard SFU connection (media is managed by pion server)
   Future<void> _initializeSFUPeerConnection() async {
-    final Map<String, dynamic> config = {
-      'iceServers': [
-        {'urls': 'stun:stun.l.google.com:19302'}
-      ]
-    };
-
-    _peerConnection = await createPeerConnection(config, {});
+    _peerConnection =
+        await createPeerConnection(_iceConfig.toRtcConfiguration(), {});
     await _processQueuedCandidates();
 
     if (_localStream != null) {
@@ -799,13 +854,8 @@ class WebRTCService extends ChangeNotifier {
     debugPrint(
         "Initializing P2P connection with: $targetUserId. Offerer: $isOfferer");
 
-    final Map<String, dynamic> config = {
-      'iceServers': [
-        {'urls': 'stun:stun.l.google.com:19302'}
-      ]
-    };
-
-    _peerConnection = await createPeerConnection(config, {});
+    _peerConnection =
+        await createPeerConnection(_iceConfig.toRtcConfiguration(), {});
     await _processQueuedCandidates();
 
     if (_localStream != null) {
