@@ -1,0 +1,42 @@
+name: Deploy web (Firebase Hosting)
+
+# Builds the Flutter web app and publishes it to Firebase Hosting
+# (https://guitar-ead-chat.web.app) on every push to the working branch.
+on:
+  push:
+    branches: [feature/focused-layout-and-fixes]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-web
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Test
+        run: |
+          flutter pub get
+          flutter test
+
+      - name: Build
+        # SERVER_WS_URL is optional: leave the variable unset to follow the
+        # URL the server publishes in Firestore (config/server).
+        env:
+          SERVER_WS_URL: ${{ vars.SERVER_WS_URL }}
+        run: flutter build web --release --dart-define=SERVER_WS_URL="$SERVER_WS_URL"
+
+      - uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          projectId: guitar-ead-chat
+          channelId: live
