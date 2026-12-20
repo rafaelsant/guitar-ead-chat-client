@@ -310,7 +310,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               backgroundColor: AppColors.surface,
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(16)),
-              title: const Text("Schedule a Meeting",
+              title: const Text("Schedule a lesson",
                   style: TextStyle(
                       color: Colors.white, fontWeight: FontWeight.bold)),
               content: SingleChildScrollView(
@@ -932,7 +932,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
     if (auth.isMockMode) {
       // Mock bypass: connect directly to WebSocket
-      await webrtc.connect(
+      final joinError = await webrtc.connect(
         wsUrl,
         roomId,
         token,
@@ -941,6 +941,11 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         maxParticipants: _maxParticipants,
         timeLimitMinutes: _timeLimitMinutes,
       );
+      if (joinError != null) {
+        if (mounted) setState(() => _isConnecting = false);
+        _showJoinError(joinError, () => _handleJoinCall(auth, webrtc));
+        return;
+      }
       _startSessionCountdown(_timeLimitMinutes * 60);
       _onJoinedRoom(roomId, true);
 
@@ -1099,6 +1104,16 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     }
   }
 
+  /// Tells the user a join failed, with a way to try again.
+  void _showJoinError(String message, VoidCallback retry) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(message),
+      duration: const Duration(seconds: 8),
+      action: SnackBarAction(label: "Retry", onPressed: retry),
+    ));
+  }
+
   // Connects WebSocket once Lobby check clears
   Future<void> _connectWebSocketSignaling(
     WebRTCService webrtc,
@@ -1122,7 +1137,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       _roomSecretKey = ChatEncryptor.deriveKeyFromRoomId(roomId);
     }
 
-    await webrtc.connect(
+    final joinError = await webrtc.connect(
       wsUrl,
       roomId,
       token,
@@ -1131,6 +1146,16 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       maxParticipants: _maxParticipants,
       timeLimitMinutes: _timeLimitMinutes,
     );
+    // Only show the call as live (to us and to the room) once the server
+    // has accepted the join.
+    if (joinError != null) {
+      if (mounted) setState(() => _isConnecting = false);
+      _showJoinError(
+          joinError,
+          () => _connectWebSocketSignaling(
+              webrtc, wsUrl, roomId, token, username, callType));
+      return;
+    }
     _startSessionCountdown(_timeLimitMinutes * 60);
     _onJoinedRoom(roomId, false);
 
@@ -1349,11 +1374,11 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         children: [
           if (showHeaderBrand) ...[
             const ChordChatWordmark(markSize: 30, fontSize: 17),
-          ] else
-            Text(
-              _currentView == 'dashboard'
-                  ? "Home"
-                  : "#${_viewingRoomId ?? ''}",
+          ] else if (_currentView == 'dashboard')
+            // A channel shows its own name in its header, so the top bar
+            // only names Home.
+            const Text(
+              "Home",
               style: const TextStyle(
                 fontWeight: FontWeight.bold,
                 color: Colors.white,
@@ -1873,6 +1898,43 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         .toList();
   }
 
+  /// Empty state: what this space is for and, where there is one, the next
+  /// thing to do.
+  Widget _emptyState({
+    required IconData icon,
+    required String title,
+    required String message,
+    Widget? action,
+  }) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 36, color: AppColors.primaryText),
+            const SizedBox(height: 12),
+            Text(title,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600)),
+            const SizedBox(height: 6),
+            Text(message,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    color: AppColors.textSecondary, fontSize: 14)),
+            if (action != null) ...[
+              const SizedBox(height: 16),
+              action,
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   void _openNotificationsPanel(BuildContext context, AuthService auth) {
     showDialog(
       context: context,
@@ -1907,11 +1969,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               const Divider(color: AppColors.outline, height: 1),
               Expanded(
                 child: auth.isMockMode
-                    ? const Center(
-                        child: Text(
-                          "No new notifications",
-                          style: TextStyle(color: AppColors.textMuted, fontSize: 13),
-                        ),
+                    ? _emptyState(
+                        icon: Icons.notifications_none,
+                        title: "You're all caught up",
+                        message: "Channels with unread messages show up here.",
                       )
                     : _buildLiveNotificationsList(context, auth),
               ),
@@ -2596,7 +2657,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               ),
               const SizedBox(width: 12),
               Text(
-                "Active session in #${webrtc.roomId}",
+                "Lesson in progress in #${webrtc.roomId}",
                 style: const TextStyle(
                     color: AppColors.successText,
                     fontWeight: FontWeight.bold,
@@ -2613,7 +2674,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                   borderRadius: BorderRadius.circular(8)),
             ),
             icon: const Icon(Icons.arrow_forward, size: 14),
-            label: const Text("Return to call",
+            label: const Text("Back to lesson",
                 style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
             onPressed: () {
               setState(() {
@@ -2751,9 +2812,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                       borderRadius: BorderRadius.circular(10)),
                 ),
                 icon: const Icon(Icons.video_call, size: 18),
-                label: const Text("Join Call",
+                label: const Text("Join lesson",
                     style:
-                        TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
                 onPressed: () {
                   if (_usernameController.text.isEmpty && auth.currentUser != null) {
                     _usernameController.text = auth.currentUser!.displayName;
@@ -4558,7 +4619,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               IconButton(
                 icon: const Icon(Icons.add_circle,
                     color: AppColors.primary, size: 28),
-                tooltip: "Schedule New Meeting",
+                tooltip: "Schedule a lesson",
                 onPressed: () => _showScheduleMeetingDialog(auth),
               ),
             ],
@@ -4623,7 +4684,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                 ),
                 child: const Center(
                   child: Text(
-                    "No upcoming meetings. Use the '+' button to schedule one.",
+                    "No lessons scheduled yet. Use + to schedule one.",
                     textAlign: TextAlign.center,
                     style: TextStyle(color: AppColors.textMuted, fontSize: 13),
                   ),
@@ -4874,7 +4935,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             crossAxisCount: 7,
             mainAxisSpacing: 4,
             crossAxisSpacing: 4,
-            childAspectRatio: 1.0,
+            // Fixed row height keeps the month compact, so the selected
+            // day's lessons stay in view below it.
+            mainAxisExtent: 42,
           ),
           itemBuilder: (context, index) {
             DateTime cellDate;
@@ -4947,7 +5010,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                     Text(
                       "${cellDate.day}",
                       style: TextStyle(
-                        color: isCurrentMonth ? Colors.white : Colors.white24,
+                        color: isCurrentMonth ? Colors.white : AppColors.textMuted,
                         fontWeight: isToday || isSelected
                             ? FontWeight.bold
                             : FontWeight.normal,
@@ -4955,7 +5018,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                       ),
                     ),
                     if (dayMeetings.isNotEmpty) ...[
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 3),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: dayMeetings.take(3).map((m) {
@@ -4964,8 +5027,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                               int.parse(colorHex.replaceAll('#', '0xFF')));
                           return Container(
                             margin: const EdgeInsets.symmetric(horizontal: 1.5),
-                            width: 5,
-                            height: 5,
+                            width: 6,
+                            height: 6,
                             decoration: BoxDecoration(
                               color: dotColor,
                               shape: BoxShape.circle,
@@ -4990,7 +5053,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text(
-              "Schedule on ${_selectedCalendarDay.day.toString().padLeft(2, '0')}/${_selectedCalendarDay.month.toString().padLeft(2, '0')}/${_selectedCalendarDay.year}",
+              DateUtils.isSameDay(_selectedCalendarDay, DateTime.now())
+                  ? "Today's lessons"
+                  : "Lessons on ${_selectedCalendarDay.day.toString().padLeft(2, '0')}/${_selectedCalendarDay.month.toString().padLeft(2, '0')}/${_selectedCalendarDay.year}",
               style: const TextStyle(
                   color: Colors.white,
                   fontWeight: FontWeight.bold,
@@ -5020,7 +5085,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                           backgroundColor: AppColors.surface,
                           shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(16)),
-                          title: const Text("Schedule a Meeting",
+                          title: const Text("Schedule a lesson",
                               style: TextStyle(
                                   color: Colors.white,
                                   fontWeight: FontWeight.bold)),
@@ -5262,7 +5327,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         ),
         child: const Center(
           child: Text(
-            "No classes scheduled for this day.",
+            "Nothing scheduled for this day yet.",
             style: TextStyle(color: AppColors.textMuted, fontSize: 12),
           ),
         ),
@@ -5898,6 +5963,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     if (auth.isMockMode) {
       webrtc.sendMockChatMessage(
         text,
+        roomId: _viewingRoomId,
+        senderId: auth.currentUser?.uid,
+        senderName: auth.currentUser?.displayName,
         replyToId: replyToId,
         replyToSenderName: replyToSenderName,
         replyToText: replyToText,
@@ -5970,7 +6038,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     final bool isHost = _firestoreRoomData != null &&
         _firestoreRoomData!['hostId'] == auth.currentUser?.uid;
     final List<Map<String, dynamic>> messages = auth.isMockMode
-        ? webrtc.mockMessages
+        ? webrtc
+            .mockMessagesFor(_viewingRoomId ?? webrtc.roomId)
             .map((m) => {
                   'id': m.id,
                   'senderId': m.senderId,
@@ -6031,11 +6100,27 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         // Message list
         Expanded(
           child: messages.isEmpty
-              ? const Center(
-                  child: Text(
-                    "No messages in room yet",
-                    style: TextStyle(color: AppColors.textMuted, fontSize: 12),
-                  ),
+              ? _emptyState(
+                  icon: Icons.chat_bubble_outline,
+                  title: "No messages yet",
+                  message: webrtc.isJoined
+                      ? "Say hi to the class."
+                      : "Say hi to the class, or start a lesson.",
+                  action: webrtc.isJoined || _viewingRoomId == null
+                      ? null
+                      : ElevatedButton.icon(
+                          icon: const Icon(Icons.video_call, size: 18),
+                          label: const Text("Join lesson"),
+                          onPressed: () {
+                            if (_usernameController.text.isEmpty &&
+                                auth.currentUser != null) {
+                              _usernameController.text =
+                                  auth.currentUser!.displayName;
+                            }
+                            _roomController.text = _viewingRoomId ?? '';
+                            _handleJoinCall(auth, webrtc);
+                          },
+                        ),
                 )
               : ListView.builder(
                   controller: _chatScrollController,
@@ -6058,7 +6143,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                     }
 
                     final String myId = auth.isMockMode
-                        ? (webrtc.myUserId ?? '')
+                        ? (webrtc.myUserId ?? auth.currentUser?.uid ?? '')
                         : (auth.currentUser?.uid ?? '');
                     final bool isSelf = senderId == myId;
                     final List<String>? mentionedNames =
@@ -6154,9 +6239,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                     final Widget bubble = Container(
                       margin: const EdgeInsets.symmetric(vertical: 4),
                       constraints: BoxConstraints(
-                        maxWidth: isMobile
-                            ? MediaQuery.of(context).size.width * 0.75
-                            : 560,
+                        maxWidth: min(
+                            MediaQuery.of(context).size.width * 0.75, 560),
                       ),
                       padding: const EdgeInsets.symmetric(
                           horizontal: 12, vertical: 8),
@@ -6171,6 +6255,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                           bottomRight: Radius.circular(isSelf ? 0 : 12),
                         ),
                       ),
+                      // Shrink-wrap to the text; the timestamp row would otherwise
+                      // stretch every bubble to its maximum width.
+                      child: IntrinsicWidth(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -6260,6 +6347,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                           ),
                         ],
                       ),
+                      ),
                     );
 
                     final Widget finalBubble = isMentioned
@@ -6317,29 +6405,6 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
         const Divider(color: AppColors.outline, height: 1),
 
-        // Emoji Shortcut bar
-        Container(
-          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
-          color: AppColors.surface,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: ['👍', '❤️', '😂', '😮', '😢', '🎉', '🎸', '🎵', '🔥']
-                .map((emoji) {
-              return InkWell(
-                onTap: () {
-                  _chatInputController.text += emoji;
-                  _scrollToBottom();
-                },
-                child: Padding(
-                  padding: const EdgeInsets.all(4.0),
-                  child: Text(emoji, style: const TextStyle(fontSize: 18)),
-                ),
-              );
-            }).toList(),
-          ),
-        ),
-
-        const Divider(color: AppColors.outline, height: 1),
 
         // Reply Preview Bar
         if (_replyingTo != null)
@@ -6443,10 +6508,51 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               Expanded(
                 child: TextField(
                   controller: _chatInputController,
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
+                  style: const TextStyle(color: Colors.white, fontSize: 15),
                   decoration: InputDecoration(
-                    hintText: "Type a message...",
+                    hintText: "Message",
                     hintStyle: const TextStyle(color: AppColors.textMuted),
+                    // Emoji picker lives in the field, so the shortcuts
+                    // don't read as reaction buttons.
+                    prefixIcon: PopupMenuButton<String>(
+                      tooltip: "Add emoji",
+                      icon: const Icon(Icons.emoji_emotions_outlined,
+                          color: AppColors.textSecondary),
+                      onSelected: (emoji) {
+                        final c = _chatInputController;
+                        final sel = c.selection;
+                        final start = sel.isValid ? sel.start : c.text.length;
+                        final end = sel.isValid ? sel.end : c.text.length;
+                        c.value = TextEditingValue(
+                          text: c.text.replaceRange(start, end, emoji),
+                          selection: TextSelection.collapsed(
+                              offset: start + emoji.length),
+                        );
+                      },
+                      itemBuilder: (context) => [
+                        PopupMenuItem<String>(
+                          enabled: false,
+                          child: Wrap(
+                            spacing: 4,
+                            runSpacing: 4,
+                            children: [
+                              '👍', '❤️', '😂', '😮', '😢', '🎉', '🎸', '🎵', '🔥'
+                            ]
+                                .map((e) => InkWell(
+                                      borderRadius: BorderRadius.circular(8),
+                                      onTap: () => Navigator.pop(context, e),
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(6),
+                                        child: Text(e,
+                                            style:
+                                                const TextStyle(fontSize: 22)),
+                                      ),
+                                    ))
+                                .toList(),
+                          ),
+                        ),
+                      ],
+                    ),
                     filled: true,
                     fillColor: AppColors.surfaceRaised,
                     contentPadding:
@@ -6461,7 +6567,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               ),
               const SizedBox(width: 8),
               IconButton(
-                icon: const Icon(Icons.send, color: AppColors.primary),
+                icon: const Icon(Icons.send, color: AppColors.primaryText),
+                tooltip: "Send",
                 onPressed: () => _sendChatMessage(webrtc, auth),
               ),
             ],
@@ -6664,14 +6771,14 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             ),
             const SizedBox(width: 6),
             const Text(
-              "Call active (someone is waiting in call)",
+              "Lesson in progress",
               style: TextStyle(color: AppColors.success, fontSize: 12, fontWeight: FontWeight.w600),
             ),
           ],
         );
       }
       return Text(
-        _isViewingDM ? "Direct message" : "Text chat and shared class log history",
+        _isViewingDM ? "Direct message" : "Class chat and notes",
         style: const TextStyle(color: AppColors.textMuted, fontSize: 12),
       );
     }
@@ -6687,11 +6794,11 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
       String statusText;
       if (activeUids.contains(myUid)) {
-        statusText = "You are in this call";
+        statusText = "You're in this lesson";
       } else if (otherNames.isNotEmpty) {
-        statusText = "Call active (${otherNames.join(', ')} waiting)";
+        statusText = "Lesson in progress with ${otherNames.join(', ')}";
       } else {
-        statusText = "Call active (someone is waiting)";
+        statusText = "Lesson in progress";
       }
 
       return Row(
@@ -6711,7 +6818,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     }
 
     return Text(
-      _isViewingDM ? "Direct message" : "Text chat and shared class log history",
+      _isViewingDM ? "Direct message" : "Class chat and notes",
       style: const TextStyle(color: AppColors.textMuted, fontSize: 12),
     );
   }

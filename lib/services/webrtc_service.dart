@@ -134,6 +134,27 @@ class ChatMessage {
   });
 }
 
+/// Shown when the call server can't be reached or drops the connection
+/// before the join is accepted.
+const callServerUnreachable =
+    "Couldn't reach the call server. Check your connection and try again.";
+
+/// Turns a signaling server join error into a message for the user.
+String joinErrorText(String serverError) {
+  final e = serverError.toLowerCase();
+  if (e.contains('room is full')) return "This lesson is full.";
+  if (e.contains('not approved') || e.contains('forbidden')) {
+    return "You're not on the guest list for this room yet. Ask the host to let you in.";
+  }
+  if (e.contains('not found') || e.contains('invalid room')) {
+    return "This room doesn't exist any more.";
+  }
+  if (e.contains('unauthorized')) {
+    return "Your sign-in has expired. Sign out and back in, then try again.";
+  }
+  return "The call server couldn't start your call. Try again in a moment.";
+}
+
 class RemoteParticipant {
   final String userId;
   final String username;
@@ -377,6 +398,21 @@ class WebRTCService extends ChangeNotifier {
   List<MediaDeviceInfo> get audioDevices => _audioDevices;
   String? get selectedAudioInputId => _selectedAudioInputId;
   List<ChatMessage> get mockMessages => _mockMessages;
+
+  /// Mock-mode chat typed while not in a call, per room. Kept on this
+  /// device only, so mock chat works without a call server.
+  final Map<String, List<ChatMessage>> _offlineMockMessages = {};
+
+  /// Mock-mode messages to show for [roomId]: the live call's chat when we
+  /// are in that room's call, otherwise the messages kept on this device.
+  List<ChatMessage> mockMessagesFor(String? roomId) {
+    if (_channel != null && roomId == _roomId) return _mockMessages;
+    return _offlineMockMessages[roomId] ?? const [];
+  }
+
+  bool _isOfflineMock(String? roomId) =>
+      _channel == null || _myUserId == null || _roomId == null ||
+      (roomId != null && roomId != _roomId);
   String? get myUsername => _myUsername;
   String? get myUserId => _myUserId;
 
@@ -494,7 +530,22 @@ class WebRTCService extends ChangeNotifier {
   }
 
   // Connect to Go backend signaling socket
-  Future<void> connect(
+  /// Completes when the server answers our join: null on success, or a
+  /// message for the user when the join failed.
+  Completer<String?>? _joinResult;
+
+  void _finishJoin(String? error) {
+    final c = _joinResult;
+    if (c != null && !c.isCompleted) c.complete(error);
+  }
+
+  /// Joins [roomId] on the signaling server at [wsUrl].
+  ///
+  /// Returns null once the server has accepted the join, or a message to
+  /// show the user when it couldn't be reached or refused. Callers should
+  /// only show the call as live (presence, countdown, "call started"
+  /// message) after a null result.
+  Future<String?> connect(
     String wsUrl,
     String roomId,
     String token,
@@ -508,9 +559,13 @@ class WebRTCService extends ChangeNotifier {
     _myUsername = username;
     notifyListeners();
 
+    final joinResult = Completer<String?>();
+    _joinResult = joinResult;
+
     try {
       debugPrint("Connecting to WebSocket: $wsUrl");
       _channel = WebSocketChannel.connect(Uri.parse(wsUrl));
+      await _channel!.ready.timeout(const Duration(seconds: 10));
       _isConnected = true;
       notifyListeners();
 
@@ -523,10 +578,12 @@ class WebRTCService extends ChangeNotifier {
         },
         onError: (e) {
           debugPrint("WebSocket error: $e");
+          _finishJoin(callServerUnreachable);
           _cleanup();
         },
         onDone: () {
           debugPrint("WebSocket connection closed.");
+          _finishJoin(callServerUnreachable);
           _cleanup();
         },
       );
@@ -546,8 +603,17 @@ class WebRTCService extends ChangeNotifier {
       _channel!.sink.add(jsonEncode(joinPayload));
     } catch (e) {
       debugPrint("Connection failed: $e");
+      _finishJoin(callServerUnreachable);
       _cleanup();
     }
+
+    final error = await joinResult.future.timeout(
+      const Duration(seconds: 15),
+      onTimeout: () => callServerUnreachable,
+    );
+    if (error != null && _channel != null) _cleanup();
+    if (identical(_joinResult, joinResult)) _joinResult = null;
+    return error;
   }
 
   // Handle incoming signaling messages from server
@@ -561,6 +627,7 @@ class WebRTCService extends ChangeNotifier {
     switch (type) {
       case 'joined':
         _isJoined = true;
+        _finishJoin(null);
         _myUserId = payload['userId'];
         _callType = payload['callType'];
         _iceConfig = IceConfig.fromJoinedPayload(payload);
@@ -747,6 +814,7 @@ class WebRTCService extends ChangeNotifier {
 
       case 'error':
         debugPrint("Signaling error: ${payload['error']}");
+        _finishJoin(joinErrorText('${payload['error'] ?? ''}'));
         _cleanup();
         break;
 
@@ -811,8 +879,27 @@ class WebRTCService extends ChangeNotifier {
 
   // Send a chat message over signaling WebSocket (mock fallback)
   void sendMockChatMessage(String text,
-      {String? replyToId, String? replyToSenderName, String? replyToText}) {
-    if (_channel == null || _myUserId == null || _roomId == null) return;
+      {String? roomId,
+      String? senderId,
+      String? senderName,
+      String? replyToId,
+      String? replyToSenderName,
+      String? replyToText}) {
+    if (_isOfflineMock(roomId)) {
+      if (roomId == null) return;
+      (_offlineMockMessages[roomId] ??= []).add(ChatMessage(
+        id: 'local-${DateTime.now().microsecondsSinceEpoch}',
+        senderId: senderId ?? 'local',
+        senderName: senderName ?? 'You',
+        text: text,
+        timestamp: DateTime.now(),
+        replyToId: replyToId,
+        replyToSenderName: replyToSenderName,
+        replyToText: replyToText,
+      ));
+      notifyListeners();
+      return;
+    }
     final String roomKey = ChatEncryptor.deriveKeyFromRoomId(_roomId!);
     final String messageId = DateTime.now().microsecondsSinceEpoch.toString();
 
@@ -853,6 +940,25 @@ class WebRTCService extends ChangeNotifier {
 
   // Edit a chat message (mock fallback)
   void editMockChatMessage(String messageId, String newText) {
+    for (final list in _offlineMockMessages.values) {
+      final i = list.indexWhere((m) => m.id == messageId);
+      if (i != -1) {
+        final m = list[i];
+        list[i] = ChatMessage(
+          id: m.id,
+          senderId: m.senderId,
+          senderName: m.senderName,
+          text: newText,
+          timestamp: m.timestamp,
+          replyToId: m.replyToId,
+          replyToSenderName: m.replyToSenderName,
+          replyToText: m.replyToText,
+          isEdited: true,
+        );
+        notifyListeners();
+        return;
+      }
+    }
     if (_channel == null || _roomId == null) return;
     final String roomKey = ChatEncryptor.deriveKeyFromRoomId(_roomId!);
 
@@ -900,6 +1006,14 @@ class WebRTCService extends ChangeNotifier {
 
   // Delete a chat message (mock fallback)
   void deleteMockChatMessage(String messageId) {
+    for (final list in _offlineMockMessages.values) {
+      final before = list.length;
+      list.removeWhere((m) => m.id == messageId);
+      if (list.length != before) {
+        notifyListeners();
+        return;
+      }
+    }
     if (_channel == null) return;
     final payload = {
       'type': 'delete_chat',
