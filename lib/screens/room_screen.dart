@@ -4087,7 +4087,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           backgroundColor: AppColors.surface,
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Text("Input channels",
+          title: const Text("Audio inputs",
               style:
                   TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
           content: ListenableBuilder(
@@ -4105,16 +4105,39 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Text(
-                      "Clean up your voice and leave your guitar untouched. "
-                      "Use one interface with two inputs, or pick a separate "
-                      "device for the instrument.",
+                      "Pick where your voice and your instrument come from. "
+                      "Clean up your voice and leave your guitar untouched.",
                       style: TextStyle(color: Colors.white70, fontSize: 13),
                     ),
                     const SizedBox(height: 12),
-                    Text("Voice: ${deviceLabel(service.selectedAudioInputId)}",
-                        style: const TextStyle(
-                            color: Colors.white54, fontSize: 12)),
-                    const SizedBox(height: 8),
+                    DropdownButtonFormField<String>(
+                      key: ValueKey('voice-${service.selectedAudioInputId}'),
+                      isExpanded: true,
+                      initialValue: service.audioDevices.any((d) =>
+                              d.deviceId == service.selectedAudioInputId)
+                          ? service.selectedAudioInputId
+                          : null,
+                      dropdownColor: AppColors.surfaceRaised,
+                      decoration: const InputDecoration(
+                        labelText: "Voice input",
+                        isDense: true,
+                      ),
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      items: [
+                        for (final d in service.audioDevices)
+                          DropdownMenuItem<String>(
+                            value: d.deviceId,
+                            child: Text(
+                                d.label.isNotEmpty ? d.label : "Audio input",
+                                overflow: TextOverflow.ellipsis),
+                          ),
+                      ],
+                      onChanged: (id) {
+                        if (id != null) service.setAudioInputDevice(id);
+                      },
+                    ),
+                    if (service.channelMixerSupported) ...[
+                    const SizedBox(height: 12),
                     DropdownButtonFormField<String?>(
                       key: ValueKey(service.instrumentInputId),
                       isExpanded: true,
@@ -4183,6 +4206,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                         "device above to mix both.",
                         style: TextStyle(color: Colors.white54, fontSize: 12),
                       ),
+                    ],
                     if (service.noiseSuppressionEnabled && (separate || split))
                       const Padding(
                         padding: EdgeInsets.only(top: 8),
@@ -4298,40 +4322,6 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   Widget _buildCallControls(WebRTCService service, AuthService auth) {
     final bool isMobile = MediaQuery.of(context).size.width < Breakpoints.mobile;
 
-    Widget dropdown = service.audioDevices.isNotEmpty
-        ? Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            decoration: BoxDecoration(
-              color: AppColors.outline,
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: DropdownButtonHideUnderline(
-              child: DropdownButton<String>(
-                dropdownColor: AppColors.surfaceRaised,
-                value: service.selectedAudioInputId,
-                icon: const Icon(Icons.keyboard_arrow_down,
-                    color: Colors.white70),
-                onChanged: (String? newId) {
-                  if (newId != null) {
-                    service.setAudioInputDevice(newId);
-                  }
-                },
-                items: service.audioDevices
-                    .map<DropdownMenuItem<String>>((device) {
-                  return DropdownMenuItem<String>(
-                    value: device.deviceId,
-                    child: Text(
-                      device.label.isNotEmpty
-                          ? device.label
-                          : "Audio Channel ${device.deviceId.length > 4 ? device.deviceId.substring(0, 4) : device.deviceId}",
-                      style: const TextStyle(color: Colors.white, fontSize: 12),
-                    ),
-                  );
-                }).toList(),
-              ),
-            ),
-          )
-        : const SizedBox.shrink();
 
     final double gap = isMobile ? 8 : 12;
     final bool screenShareBlocked =
@@ -4354,12 +4344,12 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         SizedBox(width: gap),
 
         // Per-input controls (two-input audio interfaces)
-        if (service.perChannelControlsAvailable) ...[
+        if (service.audioDevices.isNotEmpty) ...[
           _callControlButton(
             isMobile: isMobile,
             icon: Icons.tune,
             active: service.channelMixerActive,
-            tooltip: "Input channels",
+            tooltip: "Audio inputs",
             onPressed: () => _showInputChannelsDialog(service),
           ),
           SizedBox(width: gap),
@@ -4465,20 +4455,12 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           ? Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (service.audioDevices.isNotEmpty) ...[
-                  dropdown,
-                  const SizedBox(height: 12),
-                ],
                 FittedBox(fit: BoxFit.scaleDown, child: buttons),
               ],
             )
           : Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                if (service.audioDevices.isNotEmpty) ...[
-                  dropdown,
-                  const SizedBox(width: 20),
-                ],
                 buttons,
               ],
             ),

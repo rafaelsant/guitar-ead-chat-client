@@ -319,6 +319,10 @@ class WebRTCService extends ChangeNotifier {
       ChannelMixer.isSupported &&
       (_inputChannelCount >= 2 || _audioDevices.length >= 2);
 
+  /// Whether this browser can mix inputs (per-input noise suppression,
+  /// separate instrument device).
+  bool get channelMixerSupported => ChannelMixer.isSupported;
+
   /// Device used for the instrument, mixed with the main (voice) input.
   /// Null when one device carries everything.
   String? get instrumentInputId => _instrumentInputId;
@@ -358,18 +362,63 @@ class WebRTCService extends ChangeNotifier {
   String? get myUsername => _myUsername;
   String? get myUserId => _myUserId;
 
-  // Fetch list of available audio input devices
+  bool _deviceChangeListening = false;
+
+  // Fetch list of available audio input devices.
+  // Before the mic is allowed, browsers list one input with an empty id and
+  // label, so this is called again once capture has started and whenever a
+  // device is plugged in or out.
   Future<void> loadAudioDevices() async {
     try {
+      if (!_deviceChangeListening) {
+        _deviceChangeListening = true;
+        try {
+          navigator.mediaDevices.ondevicechange = (_) => loadAudioDevices();
+        } catch (e) {
+          debugPrint("devicechange not available: $e");
+        }
+      }
       final devices = await navigator.mediaDevices.enumerateDevices();
-      _audioDevices = devices.where((d) => d.kind == 'audioinput').toList();
-      if (_audioDevices.isNotEmpty && _selectedAudioInputId == null) {
-        _selectedAudioInputId = _audioDevices.first.deviceId;
+      _audioDevices = devices
+          .where((d) => d.kind == 'audioinput' && d.deviceId.isNotEmpty)
+          .toList();
+      final known =
+          _audioDevices.any((d) => d.deviceId == _selectedAudioInputId);
+      if (!known) {
+        // Show the device actually captured (the browser's choice), else the
+        // first one listed.
+        final capturing = _deviceIdOf(_rawAudioTrack);
+        _selectedAudioInputId = (capturing != null &&
+                _audioDevices.any((d) => d.deviceId == capturing))
+            ? capturing
+            : (_audioDevices.isNotEmpty ? _audioDevices.first.deviceId : null);
+      }
+      if (_instrumentInputId != null &&
+          !_audioDevices.any((d) => d.deviceId == _instrumentInputId)) {
+        _instrumentInputId = null;
       }
       notifyListeners();
     } catch (e) {
       debugPrint("Error loading audio devices: $e");
     }
+  }
+
+  static String? _deviceIdOf(MediaStreamTrack? track) {
+    if (track == null) return null;
+    try {
+      final id = track.getSettings()['deviceId']?.toString();
+      return (id == null || id.isEmpty) ? null : id;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Audio constraint for the chosen input: exact, so the browser can't
+  // substitute its own default device.
+  Object? get _audioDeviceConstraint {
+    final id = _selectedAudioInputId;
+    if (id == null || id.isEmpty) return null;
+    return {'exact': id};
   }
 
   // Set selected device and hot-swap local stream
@@ -1080,7 +1129,7 @@ class WebRTCService extends ChangeNotifier {
         'echoCancellation': false,
         'channelCount': 2,
         if (_selectedAudioInputId != null && _selectedAudioInputId!.isNotEmpty)
-          'deviceId': _selectedAudioInputId,
+          'deviceId': _audioDeviceConstraint,
       },
       'video': kMainCameraProfile.constraints(facingMode: 'user'),
     };
@@ -1101,7 +1150,7 @@ class WebRTCService extends ChangeNotifier {
             'echoCancellation': false,
             if (_selectedAudioInputId != null &&
                 _selectedAudioInputId!.isNotEmpty)
-              'deviceId': _selectedAudioInputId,
+              'deviceId': _audioDeviceConstraint,
           },
           'video': {
             'facingMode': 'user',
@@ -1145,6 +1194,8 @@ class WebRTCService extends ChangeNotifier {
     final audioTracks = _localStream?.getAudioTracks() ?? const [];
     if (audioTracks.isNotEmpty) {
       _rawAudioTrack = audioTracks.first;
+      // Mic is allowed now: refresh the list so ids and names are real.
+      await loadAudioDevices();
       if (_instrumentInputId != null) await _captureInstrumentTrack();
       await _applyAudioRouting();
     }
@@ -1204,7 +1255,7 @@ class WebRTCService extends ChangeNotifier {
         'echoCancellation': false,
         'channelCount': 2,
         if (_selectedAudioInputId != null && _selectedAudioInputId!.isNotEmpty)
-          'deviceId': _selectedAudioInputId,
+          'deviceId': _audioDeviceConstraint,
       },
       'video': false,
     };
