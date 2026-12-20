@@ -1,10 +1,10 @@
 // Per-input channel mixer for lesson audio.
 //
-// Takes the raw (unprocessed) capture track of a multi-input audio interface,
-// splits it into its input channels and lets each channel have its own
-// RNNoise noise suppression and pan, then sums them into one stereo track
-// that is sent on the call. Typical use: input 1 = voice mic (suppressed),
-// input 2 = guitar (left clean), both centred.
+// Takes raw (unprocessed) capture tracks, either the two inputs of one audio
+// interface or two different devices (e.g. headset mic + audio interface),
+// gives each its own RNNoise noise suppression and pan, then sums them into
+// one stereo track that is sent on the call. Typical use: voice mic
+// (suppressed) + guitar (left clean), both centred.
 //
 // Exposed as window.guitarEadAudio for the Dart side (channel_mixer_web.dart).
 (function () {
@@ -46,11 +46,19 @@
     param.setTargetAtTime(value, ctx.currentTime, RAMP_SECONDS / 3);
   }
 
-  async function createMixer(rawTrack) {
+  // Builds one strip per input. inputs[i] = { track, channel } where channel
+  // is 0 or 1 to take one channel of a multi-input device (input 1 / input 2
+  // of an audio interface), or -1 to take the whole device as-is (mono or
+  // stereo, e.g. a headset mic or an interface's stereo loopback pair).
+  // Two strips can come from one track (split mode) or from two different
+  // devices (e.g. headset mic for voice + audio interface for the guitar).
+  async function createMixer(tracks, channels) {
     if (!isSupported()) throw new Error('Web Audio worklets are not supported');
-
-    const settings = rawTrack.getSettings ? rawTrack.getSettings() : {};
-    const channels = Math.max(1, Math.min(2, settings.channelCount || 2));
+    const inputs = tracks.map((track, i) => ({
+      track,
+      channel: channels && channels[i] !== undefined ? channels[i] : -1,
+    }));
+    if (inputs.length === 0) throw new Error('No input tracks');
 
     // RNNoise assumes 48 kHz.
     const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
@@ -63,34 +71,68 @@
         await ctx.resume().catch(() => {});
       }
 
-      const source = ctx.createMediaStreamSource(new MediaStream([rawTrack]));
-      const splitter = ctx.createChannelSplitter(channels);
-      source.connect(splitter);
-
       const destination = ctx.createMediaStreamDestination();
       destination.channelCount = 2;
       destination.channelCountMode = 'explicit';
 
+      // One MediaStreamSource per distinct track.
+      const sources = new Map();
+      function sourceFor(track) {
+        let src = sources.get(track.id);
+        if (!src) {
+          src = ctx.createMediaStreamSource(new MediaStream([track]));
+          sources.set(track.id, src);
+        }
+        return src;
+      }
+
       const strips = [];
-      for (let i = 0; i < channels; i++) {
+      for (const input of inputs) {
+        const src = sourceFor(input.track);
+        const settings = input.track.getSettings ? input.track.getSettings() : {};
+        const trackChannels = Math.max(1, Math.min(2, settings.channelCount || 1));
+
+        // head: the strip's input at a fixed width (1 for one picked
+        // channel, else the device's own width). post: sums dry/wet and sets
+        // the width fed to the panner. A mono device is up-mixed to dual mono
+        // there so it is sent at full level in both ears, like the raw track.
+        const split = input.channel >= 0;
+        const width = split ? 1 : trackChannels;
+        const head = ctx.createGain();
+        head.channelCount = width;
+        head.channelCountMode = 'explicit';
+        head.channelInterpretation = 'speakers';
+        if (split) {
+          const splitter = ctx.createChannelSplitter(2);
+          src.connect(splitter);
+          splitter.connect(head, Math.min(input.channel, 1));
+        } else {
+          src.connect(head);
+        }
+
         const dry = ctx.createGain();
         const wet = ctx.createGain();
         wet.gain.value = 0;
         const denoiser = new AudioWorkletNode(ctx, RNNOISE_PROCESSOR, {
           numberOfInputs: 1,
           numberOfOutputs: 1,
-          channelCount: 1,
+          channelCount: width,
           channelCountMode: 'explicit',
-          outputChannelCount: [1],
-          processorOptions: { maxChannels: 1, wasmBinary: wasm },
+          outputChannelCount: [width],
+          processorOptions: { maxChannels: width, wasmBinary: wasm },
         });
+        const post = ctx.createGain();
+        post.channelCount = split ? 1 : 2;
+        post.channelCountMode = 'explicit';
+        post.channelInterpretation = 'speakers';
         const panner = ctx.createStereoPanner();
 
-        splitter.connect(dry, i);
-        splitter.connect(denoiser, i);
+        head.connect(dry);
+        head.connect(denoiser);
         denoiser.connect(wet);
-        dry.connect(panner);
-        wet.connect(panner);
+        dry.connect(post);
+        wet.connect(post);
+        post.connect(panner);
         panner.connect(destination);
 
         strips.push({ dry, wet, denoiser, panner });
@@ -100,7 +142,7 @@
 
       return {
         track: outTrack,
-        channelCount: channels,
+        channelCount: strips.length,
         setChannel(index, noiseSuppression, pan) {
           const s = strips[index];
           if (!s) return;
@@ -113,7 +155,7 @@
             s.denoiser.port.postMessage('destroy');
           }
           outTrack.stop();
-          source.disconnect();
+          for (const src of sources.values()) src.disconnect();
           ctx.close().catch(() => {});
         },
       };
