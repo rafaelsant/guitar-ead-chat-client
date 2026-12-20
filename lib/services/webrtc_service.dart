@@ -5,6 +5,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'channel_mixer.dart';
 import 'chat_encryptor.dart';
+import 'video_quality.dart';
 
 /// Opus settings for instrument-quality lesson audio.
 /// Stereo at 128 kbps with 10 ms packets keeps a guitar's full range and
@@ -860,16 +861,9 @@ class WebRTCService extends ChangeNotifier {
   Future<bool> startSecondCamera(String deviceId) async {
     if (_secondCamStream != null) await stopSecondCamera();
     try {
-      // Guess: 30 fps because picking/strumming moves faster than the
-      // fretting hand; same 640x480 as the main camera to keep bandwidth sane.
       final stream = await navigator.mediaDevices.getUserMedia({
         'audio': false,
-        'video': {
-          'deviceId': {'exact': deviceId},
-          'width': {'ideal': 640},
-          'height': {'ideal': 480},
-          'frameRate': {'ideal': 30},
-        },
+        'video': kSecondCameraProfile.constraints(deviceId: deviceId),
       });
       if (stream.getVideoTracks().isEmpty) return false;
 
@@ -966,6 +960,38 @@ class WebRTCService extends ChangeNotifier {
     }));
   }
 
+  // Re-apply the camera send settings each time a negotiation finishes: a
+  // sender only accepts them once it has encodings, and new cameras or a
+  // screen share add new senders.
+  void _watchVideoSenders() {
+    _peerConnection!.onSignalingState = (state) {
+      if (state == RTCSignalingState.RTCSignalingStateStable) {
+        _tuneVideoSenders();
+      }
+    };
+  }
+
+  Future<void> _tuneVideoSenders() async {
+    final pc = _peerConnection;
+    if (pc == null) return;
+    final mainIds = {
+      for (final t in _localStream?.getVideoTracks() ?? const []) t.id
+    };
+    final secondIds = {
+      for (final t in _secondCamStream?.getVideoTracks() ?? const []) t.id
+    };
+    for (final sender in await pc.getSenders()) {
+      final id = sender.track?.id;
+      if (id == null) continue;
+      if (mainIds.contains(id)) {
+        await tuneVideoSender(sender, kMainCameraProfile);
+      } else if (secondIds.contains(id)) {
+        await tuneVideoSender(sender, kSecondCameraProfile);
+      }
+      // Screen share keeps the browser defaults (it already favours detail).
+    }
+  }
+
   Future<void> _sendOffer() async {
     if (_peerConnection == null) return;
     final offer = _tunedDescription(await _peerConnection!.createOffer({}));
@@ -1031,12 +1057,7 @@ class WebRTCService extends ChangeNotifier {
         if (_selectedAudioInputId != null && _selectedAudioInputId!.isNotEmpty)
           'deviceId': _selectedAudioInputId,
       },
-      'video': {
-        'facingMode': 'user',
-        'width': {'ideal': 640},
-        'height': {'ideal': 480},
-        'frameRate': {'ideal': 24},
-      },
+      'video': kMainCameraProfile.constraints(facingMode: 'user'),
     };
 
     try {
@@ -1146,6 +1167,7 @@ class WebRTCService extends ChangeNotifier {
   Future<void> _initializeSFUPeerConnection() async {
     _peerConnection =
         await createPeerConnection(_iceConfig.toRtcConfiguration(), {});
+    _watchVideoSenders();
     await _processQueuedCandidates();
 
     if (_localStream != null) {
@@ -1251,6 +1273,7 @@ class WebRTCService extends ChangeNotifier {
 
     _peerConnection =
         await createPeerConnection(_iceConfig.toRtcConfiguration(), {});
+    _watchVideoSenders();
     await _processQueuedCandidates();
 
     if (_localStream != null) {
