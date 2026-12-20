@@ -251,7 +251,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                 );
                                 if (!success && mounted) {
                                   ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(content: Text("Authentication Failed. Check logs.")),
+                                    SnackBar(content: Text(auth.lastError ?? "Sign-in failed.")),
                                   );
                                 }
                               },
