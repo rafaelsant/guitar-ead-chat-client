@@ -245,6 +245,11 @@ class WebRTCService extends ChangeNotifier {
   int _inputChannelCount = 1;
   final List<bool> _channelNoiseSuppression = [false, false];
   bool _centreInputs = true;
+  // Optional second device for the instrument (e.g. an audio interface's
+  // loopback pair) while the main input device carries the voice.
+  String? _instrumentInputId;
+  MediaStreamTrack? _instrumentRawTrack;
+  String? _instrumentInputError;
   String? _roomId;
   String? _callType; // "p2p" or "sfu"
   String? _myUserId;
@@ -307,9 +312,25 @@ class WebRTCService extends ChangeNotifier {
   /// two-input audio interface).
   int get inputChannelCount => _inputChannelCount;
 
-  /// Whether per-input controls can be offered on this platform/input.
+  /// Whether per-input controls can be offered: a two-input device to
+  /// split, or a second device to add for the instrument.
   bool get perChannelControlsAvailable =>
-      ChannelMixer.isSupported && _inputChannelCount >= 2;
+      ChannelMixer.isSupported &&
+      (_inputChannelCount >= 2 || _audioDevices.length >= 2);
+
+  /// Device used for the instrument, mixed with the main (voice) input.
+  /// Null when one device carries everything.
+  String? get instrumentInputId => _instrumentInputId;
+
+  /// True while a separate instrument device is being captured and mixed.
+  bool get usesSeparateInstrumentInput => _instrumentRawTrack != null;
+
+  /// Why the instrument device could not be opened, if it failed.
+  String? get instrumentInputError => _instrumentInputError;
+
+  /// Whether the main input itself has two inputs to split (no second device).
+  bool get splitsMainInput =>
+      _instrumentRawTrack == null && _inputChannelCount >= 2;
 
   bool channelNoiseSuppression(int index) => _channelNoiseSuppression[index];
 
@@ -353,6 +374,10 @@ class WebRTCService extends ChangeNotifier {
   // Set selected device and hot-swap local stream
   Future<void> setAudioInputDevice(String deviceId) async {
     _selectedAudioInputId = deviceId;
+    if (deviceId == _instrumentInputId) {
+      // One device can't be both voice and instrument.
+      await setInstrumentInputDevice(null);
+    }
     notifyListeners();
     if (_localStream != null) {
       // Re-capture local media with the new device ID
@@ -1099,7 +1124,51 @@ class WebRTCService extends ChangeNotifier {
     final audioTracks = _localStream?.getAudioTracks() ?? const [];
     if (audioTracks.isNotEmpty) {
       _rawAudioTrack = audioTracks.first;
+      if (_instrumentInputId != null) await _captureInstrumentTrack();
       await _applyAudioRouting();
+    }
+  }
+
+  /// Picks a second input device for the instrument (null = off). Its audio
+  /// is mixed with the main input, each with its own noise suppression.
+  Future<void> setInstrumentInputDevice(String? deviceId) async {
+    if (deviceId != null && deviceId == _selectedAudioInputId) return;
+    _instrumentInputId = deviceId;
+    _instrumentInputError = null;
+    notifyListeners();
+    if (_localStream == null) return;
+
+    final oldTrack = _instrumentRawTrack;
+    _instrumentRawTrack = null;
+    if (deviceId != null) await _captureInstrumentTrack();
+    await _applyAudioRouting();
+    await oldTrack?.stop();
+  }
+
+  // Opens the instrument device raw (no processing, stereo if it has it).
+  Future<void> _captureInstrumentTrack() async {
+    final id = _instrumentInputId;
+    if (id == null) return;
+    try {
+      final stream = await navigator.mediaDevices.getUserMedia({
+        'audio': {
+          'deviceId': {'exact': id},
+          'noiseSuppression': false,
+          'autoGainControl': false,
+          'echoCancellation': false,
+          'channelCount': 2,
+        },
+        'video': false,
+      });
+      final tracks = stream.getAudioTracks();
+      if (tracks.isEmpty) throw Exception("no audio track");
+      _instrumentRawTrack = tracks.first;
+      _instrumentInputError = null;
+    } catch (e) {
+      debugPrint("Could not open instrument input $id: $e");
+      _instrumentRawTrack = null;
+      _instrumentInputError = "Couldn't open that device. Is another app "
+          "using it exclusively?";
     }
   }
 
@@ -1483,8 +1552,9 @@ class WebRTCService extends ChangeNotifier {
 
   bool get _wantsMixer =>
       ChannelMixer.isSupported &&
-      _inputChannelCount >= 2 &&
-      (_centreInputs || _channelNoiseSuppression.contains(true));
+      (_instrumentRawTrack != null ||
+          (_inputChannelCount >= 2 &&
+              (_centreInputs || _channelNoiseSuppression.contains(true))));
 
   static int _channelCountOf(MediaStreamTrack track) {
     try {
@@ -1506,11 +1576,19 @@ class WebRTCService extends ChangeNotifier {
     ChannelMixer? oldMixer;
     MediaStreamTrack sendTrack = raw;
     if (_wantsMixer) {
-      if (_mixer == null || _mixer!.source.id != raw.id) {
+      final instrument = _instrumentRawTrack;
+      final inputs = instrument != null
+          // Two devices: whole voice device + whole instrument device.
+          ? [MixerInput(raw), MixerInput(instrument)]
+          // One two-input device: split it into input 1 and input 2.
+          : [MixerInput(raw, channel: 0), MixerInput(raw, channel: 1)];
+      final ids = inputs.map((i) => i.track.id).toList();
+      final current = _mixer?.sources.map((t) => t.id).toList();
+      if (current == null || !listEquals(current, ids)) {
         oldMixer = _mixer;
         _mixer = null;
         try {
-          _mixer = await ChannelMixer.create(raw);
+          _mixer = await ChannelMixer.create(inputs);
         } catch (e) {
           debugPrint("Channel mixer unavailable, sending raw input: $e");
         }
@@ -1521,7 +1599,11 @@ class WebRTCService extends ChangeNotifier {
           mixer.setChannel(
             i,
             noiseSuppression: _channelNoiseSuppression[i],
-            pan: _centreInputs ? 0.0 : (i == 0 ? -1.0 : 1.0),
+            // Two separate devices are always centred; a split two-input
+            // device can also be kept hard left/right (a stereo source).
+            pan: (_centreInputs || _instrumentRawTrack != null)
+                ? 0.0
+                : (i == 0 ? -1.0 : 1.0),
           );
         }
         sendTrack = mixer.track;
@@ -1600,6 +1682,8 @@ class WebRTCService extends ChangeNotifier {
     _mixer = null;
     _rawAudioTrack?.stop();
     _rawAudioTrack = null;
+    _instrumentRawTrack?.stop();
+    _instrumentRawTrack = null;
     _inputChannelCount = 1;
 
     if (_localRenderer != null) {

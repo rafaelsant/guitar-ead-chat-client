@@ -4055,13 +4055,23 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     return list;
   }
 
-  // Per-input noise suppression and panning for two-input audio interfaces
+  // Per-input noise suppression and panning: either the two inputs of one
+  // audio interface, or a voice device plus a separate instrument device.
   Future<void> _showInputChannelsDialog(WebRTCService service) async {
-    Widget channelSwitch(int index, String hint) {
+    String deviceLabel(String? id) {
+      for (final d in service.audioDevices) {
+        if (d.deviceId == id) {
+          return d.label.isNotEmpty ? d.label : "Audio input";
+        }
+      }
+      return "Audio input";
+    }
+
+    Widget channelSwitch(int index, String title, String hint) {
       return SwitchListTile(
         contentPadding: EdgeInsets.zero,
         activeColor: AppColors.primary,
-        title: Text("Input ${index + 1}: noise suppression",
+        title: Text(title,
             style: const TextStyle(color: Colors.white, fontSize: 14)),
         subtitle: Text(hint,
             style: const TextStyle(color: Colors.white54, fontSize: 12)),
@@ -4083,42 +4093,104 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           content: ListenableBuilder(
             listenable: service,
             builder: (context, _) {
+              final separate = service.usesSeparateInstrumentInput;
+              final split = service.splitsMainInput;
+              final instrumentChoices = service.audioDevices
+                  .where((d) => d.deviceId != service.selectedAudioInputId)
+                  .toList();
               return SizedBox(
-                width: 360,
+                width: 380,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Text(
-                      "Clean up one input, such as your voice mic, and leave "
-                      "the other, such as your guitar, untouched.",
+                      "Clean up your voice and leave your guitar untouched. "
+                      "Use one interface with two inputs, or pick a separate "
+                      "device for the instrument.",
                       style: TextStyle(color: Colors.white70, fontSize: 13),
                     ),
+                    const SizedBox(height: 12),
+                    Text("Voice: ${deviceLabel(service.selectedAudioInputId)}",
+                        style: const TextStyle(
+                            color: Colors.white54, fontSize: 12)),
                     const SizedBox(height: 8),
-                    channelSwitch(0, "e.g. voice mic"),
-                    channelSwitch(1, "e.g. guitar"),
-                    const Divider(color: Colors.white12),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      activeColor: AppColors.primary,
-                      title: const Text("Centre both inputs",
-                          style: TextStyle(color: Colors.white, fontSize: 14)),
-                      subtitle: const Text(
-                          "On: voice and guitar in both ears. Off: input 1 "
-                          "left, input 2 right, for a stereo source.",
-                          style:
-                              TextStyle(color: Colors.white54, fontSize: 12)),
-                      value: service.centreInputs,
-                      onChanged: (v) => service.setCentreInputs(v),
+                    DropdownButtonFormField<String?>(
+                      key: ValueKey(service.instrumentInputId),
+                      isExpanded: true,
+                      initialValue: service.instrumentInputId,
+                      dropdownColor: AppColors.surfaceRaised,
+                      decoration: const InputDecoration(
+                        labelText: "Instrument input",
+                        isDense: true,
+                      ),
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      items: [
+                        DropdownMenuItem<String?>(
+                          value: null,
+                          child: Text(
+                              service.inputChannelCount >= 2
+                                  ? "Same device (input 1 + input 2)"
+                                  : "None",
+                              overflow: TextOverflow.ellipsis),
+                        ),
+                        for (final d in instrumentChoices)
+                          DropdownMenuItem<String?>(
+                            value: d.deviceId,
+                            child: Text(
+                                d.label.isNotEmpty ? d.label : "Audio input",
+                                overflow: TextOverflow.ellipsis),
+                          ),
+                      ],
+                      onChanged: (id) => service.setInstrumentInputDevice(id),
                     ),
-                    if (service.noiseSuppressionEnabled)
+                    if (service.instrumentInputError != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(service.instrumentInputError!,
+                            style: const TextStyle(
+                                color: AppColors.warningText, fontSize: 12)),
+                      ),
+                    const SizedBox(height: 8),
+                    if (separate) ...[
+                      channelSwitch(0, "Voice: noise suppression",
+                          deviceLabel(service.selectedAudioInputId)),
+                      channelSwitch(1, "Instrument: noise suppression",
+                          deviceLabel(service.instrumentInputId)),
+                    ] else if (split) ...[
+                      channelSwitch(
+                          0, "Input 1: noise suppression", "e.g. voice mic"),
+                      channelSwitch(
+                          1, "Input 2: noise suppression", "e.g. guitar"),
+                      const Divider(color: Colors.white12),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        activeColor: AppColors.primary,
+                        title: const Text("Centre both inputs",
+                            style:
+                                TextStyle(color: Colors.white, fontSize: 14)),
+                        subtitle: const Text(
+                            "On: voice and guitar in both ears. Off: input 1 "
+                            "left, input 2 right, for a stereo source.",
+                            style: TextStyle(
+                                color: Colors.white54, fontSize: 12)),
+                        value: service.centreInputs,
+                        onChanged: (v) => service.setCentreInputs(v),
+                      ),
+                    ] else
+                      const Text(
+                        "Your voice device has one input. Pick an instrument "
+                        "device above to mix both.",
+                        style: TextStyle(color: Colors.white54, fontSize: 12),
+                      ),
+                    if (service.noiseSuppressionEnabled && (separate || split))
                       const Padding(
                         padding: EdgeInsets.only(top: 8),
                         child: Text(
-                          "Whole-input noise suppression is on. Turning on "
-                          "an input here switches it off.",
-                          style:
-                              TextStyle(color: AppColors.warningText, fontSize: 12),
+                          "Whole-input noise suppression is on (Music mode "
+                          "off). Turning on a channel here switches it off.",
+                          style: TextStyle(
+                              color: AppColors.warningText, fontSize: 12),
                         ),
                       ),
                   ],
