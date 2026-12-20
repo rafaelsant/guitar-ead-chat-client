@@ -285,10 +285,14 @@ class WebRTCService extends ChangeNotifier {
   // with source "camera2" so other clients can tell it apart from the main
   // camera and from screen share.
   static const String secondCameraSource = 'camera2';
+  // Label for screen share tracks, so receivers never confuse them with a
+  // camera.
+  static const String screenShareSource = 'screen';
   static const String secondCameraSuffix = '_cam2';
   MediaStream? _secondCamStream;
   RTCVideoRenderer? _secondCamRenderer;
   RTCRtpSender? _secondCamSender;
+  RTCRtpSender? _screenSender;
   String? _secondCamDeviceId;
   List<MediaDeviceInfo> _videoDevices = [];
 
@@ -640,6 +644,8 @@ class WebRTCService extends ChangeNotifier {
         }
         if (source == secondCameraSource && ownerId != null) {
           _removeRemoteTile('$ownerId$secondCameraSuffix');
+        } else if (source == screenShareSource && ownerId != null) {
+          _removeRemoteTile('${ownerId}_screen');
         }
         break;
 
@@ -919,25 +925,8 @@ class WebRTCService extends ChangeNotifier {
 
       if (_peerConnection != null &&
           _screenStream!.getVideoTracks().isNotEmpty) {
-        final track = _screenStream!.getVideoTracks().first;
-        await _peerConnection!.addTrack(track, _screenStream!);
-        // Trigger renegotiation
-        final offer = _tunedDescription(await _peerConnection!.createOffer({}));
-        await _peerConnection!.setLocalDescription(offer);
-        if (_callType == 'p2p') {
-          _channel?.sink.add(jsonEncode({
-            'type': 'offer',
-            'payload': {
-              'sdp': offer.sdp,
-              'targetUserId': _p2pPartnerId,
-            }
-          }));
-        } else {
-          _channel?.sink.add(jsonEncode({
-            'type': 'offer',
-            'payload': {'sdp': offer.sdp}
-          }));
-        }
+        await _publishScreenShare();
+        await _sendOffer();
       }
 
       // Auto-stop when user clicks browser's "Stop sharing" button
@@ -952,9 +941,24 @@ class WebRTCService extends ChangeNotifier {
 
   // Stop screen sharing and clean up
   Future<void> stopScreenShare() async {
-    if (_screenStream == null) return;
-    _screenStream!.getTracks().forEach((t) => t.stop());
+    final stream = _screenStream;
+    if (stream == null) return;
     _screenStream = null;
+    final tracks = stream.getVideoTracks();
+    if (tracks.isNotEmpty) {
+      _sendTrackSignal('track_ended', tracks.first.id!, stream.id,
+          source: screenShareSource);
+    }
+    if (_peerConnection != null && _screenSender != null) {
+      try {
+        await _peerConnection!.removeTrack(_screenSender!);
+        await _sendOffer();
+      } catch (e) {
+        debugPrint("Error removing screen share track: $e");
+      }
+    }
+    _screenSender = null;
+    stream.getTracks().forEach((t) => t.stop());
     if (_screenRenderer != null) {
       _screenRenderer!.srcObject = null;
       await _screenRenderer!.dispose();
@@ -1057,12 +1061,28 @@ class WebRTCService extends ChangeNotifier {
   Future<void> _publishSecondCamera() async {
     final stream = _secondCamStream;
     if (_peerConnection == null || stream == null) return;
+    _secondCamSender = await _publishExtraVideo(stream, secondCameraSource);
+  }
+
+  Future<void> _publishScreenShare() async {
+    final stream = _screenStream;
+    if (_peerConnection == null ||
+        stream == null ||
+        stream.getVideoTracks().isEmpty) {
+      return;
+    }
+    _screenSender = await _publishExtraVideo(stream, screenShareSource);
+  }
+
+  // Label an extra video (second camera, screen share), then send it on its
+  // own send-only m-line. The label goes first so the SFU (or P2P partner)
+  // knows it before the offer carrying the track arrives. addTrack() could
+  // reuse a transceiver the SFU opened to send us someone else's video: the
+  // SFU then never receives this track, and we lose that person's video.
+  Future<RTCRtpSender> _publishExtraVideo(
+      MediaStream stream, String source) async {
     final track = stream.getVideoTracks().first;
-    _sendTrackSignal('track_source', track.id!, stream.id,
-        source: secondCameraSource);
-    // Its own send-only m-line. addTrack() could reuse a transceiver the
-    // SFU opened to send us someone else's video, and then neither side
-    // would see that video or this camera.
+    _sendTrackSignal('track_source', track.id!, stream.id, source: source);
     final transceiver = await _peerConnection!.addTransceiver(
       track: track,
       kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
@@ -1071,7 +1091,7 @@ class WebRTCService extends ChangeNotifier {
         streams: [stream],
       ),
     );
-    _secondCamSender = transceiver.sender;
+    return transceiver.sender;
   }
 
   void _sendTrackSignal(String type, String trackId, String streamId,
@@ -1135,11 +1155,16 @@ class WebRTCService extends ChangeNotifier {
 
   // Show a remote second camera as its own tile ("<uid>_cam2").
   Future<void> _addRemoteSecondCamera(String ownerId, String username,
+          MediaStreamTrack track, MediaStream stream) =>
+      _addRemoteVideoTile(
+          '$ownerId$secondCameraSuffix', username, track, stream);
+
+  // Show an extra remote video (second camera, screen share) as its own tile.
+  Future<void> _addRemoteVideoTile(String tileId, String username,
       MediaStreamTrack track, MediaStream stream) async {
-    final tileId = '$ownerId$secondCameraSuffix';
     final idx = _remoteParticipants.indexWhere((p) => p.userId == tileId);
     if (idx != -1) {
-      // Camera was switched off and on again: replace the old tile
+      // Switched off and on again: replace the old tile
       _remoteParticipants.removeAt(idx).dispose();
     }
     final renderer = RTCVideoRenderer();
@@ -1350,6 +1375,7 @@ class WebRTCService extends ChangeNotifier {
       });
     }
     await _publishSecondCamera();
+    await _publishScreenShare();
 
     _peerConnection!.onIceCandidate = (candidate) {
       _channel!.sink.add(jsonEncode({
@@ -1376,6 +1402,12 @@ class WebRTCService extends ChangeNotifier {
       if (metadata?['source'] == secondCameraSource &&
           event.track.kind == 'video') {
         await _addRemoteSecondCamera(userId, username, event.track, stream);
+        return;
+      }
+      if (metadata?['source'] == screenShareSource &&
+          event.track.kind == 'video') {
+        await _addRemoteVideoTile(
+            '${userId}_screen', username, event.track, stream);
         return;
       }
 
@@ -1456,6 +1488,7 @@ class WebRTCService extends ChangeNotifier {
       });
     }
     await _publishSecondCamera();
+    await _publishScreenShare();
 
     _peerConnection!.onIceCandidate = (candidate) {
       _channel!.sink.add(jsonEncode({
@@ -1475,6 +1508,12 @@ class WebRTCService extends ChangeNotifier {
       if (event.streams.isEmpty) return;
       final MediaStream stream = event.streams.first;
 
+      if (_p2pTrackSources[stream.id] == screenShareSource &&
+          event.track.kind == 'video') {
+        await _addRemoteVideoTile('${targetUserId}_screen',
+            _p2pPartnerName ?? 'Partner', event.track, stream);
+        return;
+      }
       if (_p2pTrackSources[stream.id] == secondCameraSource &&
           event.track.kind == 'video') {
         await _addRemoteSecondCamera(
@@ -1835,6 +1874,7 @@ class WebRTCService extends ChangeNotifier {
       _secondCamStream = null;
     }
     _secondCamDeviceId = null;
+    _screenSender = null;
     _secondCamSender = null;
     if (_secondCamRenderer != null) {
       _secondCamRenderer!.srcObject = null;
