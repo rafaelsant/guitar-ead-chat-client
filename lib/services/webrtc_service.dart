@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -194,10 +195,14 @@ class IceConfig {
         if (entry is! Map || entry['urls'] == null) continue;
         final urls = entry['urls'];
         final server = <String, dynamic>{
-          'urls': urls is List ? urls.map((u) => u.toString()).toList() : urls.toString(),
+          'urls': urls is List
+              ? urls.map((u) => u.toString()).toList()
+              : urls.toString(),
         };
-        if (entry['username'] != null) server['username'] = entry['username'].toString();
-        if (entry['credential'] != null) server['credential'] = entry['credential'].toString();
+        if (entry['username'] != null)
+          server['username'] = entry['username'].toString();
+        if (entry['credential'] != null)
+          server['credential'] = entry['credential'].toString();
         servers.add(server);
       }
     }
@@ -269,6 +274,29 @@ class WebRTCService extends ChangeNotifier {
   MediaStream? _screenStream;
   RTCVideoRenderer? _screenRenderer;
 
+  // Second camera (e.g. pointed at the picking hand while the main camera
+  // shows the fretting hand). Published as an extra video track labelled
+  // with source "camera2" so other clients can tell it apart from the main
+  // camera and from screen share.
+  static const String secondCameraSource = 'camera2';
+  static const String secondCameraSuffix = '_cam2';
+  MediaStream? _secondCamStream;
+  RTCVideoRenderer? _secondCamRenderer;
+  RTCRtpSender? _secondCamSender;
+  String? _secondCamDeviceId;
+  List<MediaDeviceInfo> _videoDevices = [];
+
+  // P2P only: track labels relayed from the partner (TrackID -> source)
+  final Map<String, String> _p2pTrackSources = {};
+
+  // Signaling messages are handled one at a time, in arrival order, so an
+  // answer can never be applied while an earlier offer is still being handled.
+  Future<void> _signalQueue = Future.value();
+
+  // SFU: completes once the peer connection exists, so a server offer that
+  // arrives while we are still opening the camera is not dropped.
+  Completer<void>? _sfuPeerConnectionReady;
+
   bool get isConnected => _isConnected;
   bool get isJoined => _isJoined;
   bool get isMuted => _isMuted;
@@ -292,6 +320,10 @@ class WebRTCService extends ChangeNotifier {
   /// Whether the per-input mixer is currently processing the sent audio.
   bool get channelMixerActive => _mixer != null;
   bool get isScreenSharing => _screenStream != null;
+  bool get isSecondCameraOn => _secondCamStream != null;
+  RTCVideoRenderer? get secondCameraRenderer => _secondCamRenderer;
+  String? get secondCameraDeviceId => _secondCamDeviceId;
+  List<MediaDeviceInfo> get videoDevices => _videoDevices;
   String? get roomId => _roomId;
   String? get callType => _callType;
   List<RemoteParticipant> get remoteParticipants => _remoteParticipants;
@@ -351,7 +383,11 @@ class WebRTCService extends ChangeNotifier {
 
       // Start listening to WebSocket messages
       _channel!.stream.listen(
-        (message) => _handleSignalingMessage(message),
+        (message) {
+          _signalQueue = _signalQueue
+              .then((_) => _handleSignalingMessage(message))
+              .catchError((e) => debugPrint("Signaling handler error: $e"));
+        },
         onError: (e) {
           debugPrint("WebSocket error: $e");
           _cleanup();
@@ -410,7 +446,13 @@ class WebRTCService extends ChangeNotifier {
 
         // 3. Setup Connection
         if (_callType == 'sfu') {
-          await _initializeSFUPeerConnection();
+          final ready = Completer<void>();
+          _sfuPeerConnectionReady = ready;
+          try {
+            await _initializeSFUPeerConnection();
+          } finally {
+            if (!ready.isCompleted) ready.complete();
+          }
         }
         break;
 
@@ -434,10 +476,42 @@ class WebRTCService extends ChangeNotifier {
         final String trackId = payload['trackId'];
         final String userId = payload['userId'];
         final String username = payload['username'];
-        _trackMetadata[trackId] = {
+        final info = {
           'userId': userId,
           'username': username,
+          'source': (payload['source'] ?? '') as String,
         };
+        _trackMetadata[trackId] = info;
+        // Browsers give received tracks new random ids, but keep the stream
+        // id, so onTrack looks the sender up by stream id.
+        final String? streamId = payload['streamId'];
+        if (streamId != null && streamId.isNotEmpty) {
+          _trackMetadata[streamId] = info;
+        }
+        break;
+
+      case 'track_source':
+        // P2P: the partner labels one of its tracks (by stream id, which
+        // survives the trip) before offering it
+        final String key = payload['streamId'] ?? payload['trackId'];
+        _p2pTrackSources[key] = payload['source'] ?? '';
+        break;
+
+      case 'track_removed': // SFU: the server stopped forwarding a track
+      case 'track_ended': // P2P: the partner stopped publishing a track
+        final String endedTrackId = payload['trackId'];
+        final String? endedStreamId = payload['streamId'];
+        final String? ownerId = payload['userId'] ?? payload['senderUserId'];
+        final String source =
+            payload['source'] ?? _trackMetadata[endedTrackId]?['source'] ?? '';
+        _trackMetadata.remove(endedTrackId);
+        if (endedStreamId != null) {
+          _trackMetadata.remove(endedStreamId);
+          _p2pTrackSources.remove(endedStreamId);
+        }
+        if (source == secondCameraSource && ownerId != null) {
+          _removeRemoteTile('$ownerId$secondCameraSuffix');
+        }
         break;
 
       case 'offer':
@@ -446,6 +520,9 @@ class WebRTCService extends ChangeNotifier {
 
         if (_localStreamFuture != null) {
           await _localStreamFuture;
+        }
+        if (_callType == 'sfu') {
+          await _sfuPeerConnectionReady?.future;
         }
 
         if (_callType == 'p2p') {
@@ -457,6 +534,17 @@ class WebRTCService extends ChangeNotifier {
         }
 
         if (_peerConnection == null) return;
+
+        // SFU offer collision: the server drops our pending offer, so we
+        // take its offer (the browser rolls ours back) and offer again after
+        // answering, to publish whatever our offer carried.
+        bool reofferAfterAnswer = false;
+        if (_callType == 'sfu') {
+          final state = await _peerConnection!.getSignalingState();
+          reofferAfterAnswer =
+              state == RTCSignalingState.RTCSignalingStateHaveLocalOffer;
+        }
+
         await _peerConnection!.setRemoteDescription(
           RTCSessionDescription(tuneOpusSdp(sdp), 'offer'),
         );
@@ -478,6 +566,9 @@ class WebRTCService extends ChangeNotifier {
             'type': 'answer',
             'payload': {'sdp': answer.sdp}
           }));
+        }
+        if (reofferAfterAnswer) {
+          await _sendOffer();
         }
         break;
 
@@ -743,6 +834,181 @@ class WebRTCService extends ChangeNotifier {
     notifyListeners();
   }
 
+  // List cameras so the user can pick which one films the picking hand.
+  Future<void> loadVideoDevices() async {
+    try {
+      final devices = await navigator.mediaDevices.enumerateDevices();
+      _videoDevices = devices.where((d) => d.kind == 'videoinput').toList();
+      notifyListeners();
+    } catch (e) {
+      debugPrint("Error loading video devices: $e");
+    }
+  }
+
+  // Device ID of the main camera, so the picker can grey it out.
+  String? get mainCameraDeviceId {
+    final tracks = _localStream?.getVideoTracks() ?? [];
+    if (tracks.isEmpty) return null;
+    try {
+      return tracks.first.getSettings()['deviceId']?.toString();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Start sending a second camera alongside the main one.
+  Future<bool> startSecondCamera(String deviceId) async {
+    if (_secondCamStream != null) await stopSecondCamera();
+    try {
+      // Guess: 30 fps because picking/strumming moves faster than the
+      // fretting hand; same 640x480 as the main camera to keep bandwidth sane.
+      final stream = await navigator.mediaDevices.getUserMedia({
+        'audio': false,
+        'video': {
+          'deviceId': {'exact': deviceId},
+          'width': {'ideal': 640},
+          'height': {'ideal': 480},
+          'frameRate': {'ideal': 30},
+        },
+      });
+      if (stream.getVideoTracks().isEmpty) return false;
+
+      _secondCamStream = stream;
+      _secondCamDeviceId = deviceId;
+      _secondCamRenderer = RTCVideoRenderer();
+      await _secondCamRenderer!.initialize();
+      _secondCamRenderer!.srcObject = stream;
+
+      final track = stream.getVideoTracks().first;
+      // Camera unplugged or permission revoked
+      track.onEnded = () => stopSecondCamera();
+
+      if (_peerConnection != null) {
+        await _publishSecondCamera();
+        await _sendOffer();
+      }
+      notifyListeners();
+      return true;
+    } catch (e) {
+      debugPrint("Second camera failed: $e");
+      await stopSecondCamera();
+      return false;
+    }
+  }
+
+  // Stop the second camera and tell the others to drop its tile.
+  Future<void> stopSecondCamera() async {
+    final stream = _secondCamStream;
+    if (stream == null) return;
+    _secondCamStream = null;
+    _secondCamDeviceId = null;
+
+    final tracks = stream.getVideoTracks();
+    if (tracks.isNotEmpty) {
+      _sendTrackSignal('track_ended', tracks.first.id!, stream.id,
+          source: secondCameraSource);
+    }
+    if (_peerConnection != null && _secondCamSender != null) {
+      try {
+        await _peerConnection!.removeTrack(_secondCamSender!);
+        await _sendOffer();
+      } catch (e) {
+        debugPrint("Error removing second camera track: $e");
+      }
+    }
+    _secondCamSender = null;
+
+    for (final t in stream.getTracks()) {
+      t.stop();
+    }
+    if (_secondCamRenderer != null) {
+      _secondCamRenderer!.srcObject = null;
+      await _secondCamRenderer!.dispose();
+      _secondCamRenderer = null;
+    }
+    notifyListeners();
+  }
+
+  // Label the second camera track, then add it to the peer connection.
+  // The label goes first so the SFU (or P2P partner) knows it before the
+  // offer carrying the track arrives.
+  Future<void> _publishSecondCamera() async {
+    final stream = _secondCamStream;
+    if (_peerConnection == null || stream == null) return;
+    final track = stream.getVideoTracks().first;
+    _sendTrackSignal('track_source', track.id!, stream.id,
+        source: secondCameraSource);
+    // Its own send-only m-line. addTrack() could reuse a transceiver the
+    // SFU opened to send us someone else's video, and then neither side
+    // would see that video or this camera.
+    final transceiver = await _peerConnection!.addTransceiver(
+      track: track,
+      kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
+      init: RTCRtpTransceiverInit(
+        direction: TransceiverDirection.SendOnly,
+        streams: [stream],
+      ),
+    );
+    _secondCamSender = transceiver.sender;
+  }
+
+  void _sendTrackSignal(String type, String trackId, String streamId,
+      {String? source}) {
+    _channel?.sink.add(jsonEncode({
+      'type': type,
+      'payload': {
+        'trackId': trackId,
+        'streamId': streamId,
+        if (source != null) 'source': source,
+        if (_callType == 'p2p' && _p2pPartnerId != null)
+          'targetUserId': _p2pPartnerId,
+      }
+    }));
+  }
+
+  Future<void> _sendOffer() async {
+    if (_peerConnection == null) return;
+    final offer = _tunedDescription(await _peerConnection!.createOffer({}));
+    await _peerConnection!.setLocalDescription(offer);
+    _channel?.sink.add(jsonEncode({
+      'type': 'offer',
+      'payload': {
+        'sdp': offer.sdp,
+        if (_callType == 'p2p') 'targetUserId': _p2pPartnerId,
+      }
+    }));
+  }
+
+  // Show a remote second camera as its own tile ("<uid>_cam2").
+  Future<void> _addRemoteSecondCamera(String ownerId, String username,
+      MediaStreamTrack track, MediaStream stream) async {
+    final tileId = '$ownerId$secondCameraSuffix';
+    final idx = _remoteParticipants.indexWhere((p) => p.userId == tileId);
+    if (idx != -1) {
+      // Camera was switched off and on again: replace the old tile
+      _remoteParticipants.removeAt(idx).dispose();
+    }
+    final renderer = RTCVideoRenderer();
+    await renderer.initialize();
+    renderer.srcObject = stream;
+    _remoteParticipants.add(RemoteParticipant(
+      userId: tileId,
+      username: username,
+      trackId: track.id ?? tileId,
+      stream: stream,
+      renderer: renderer,
+    ));
+    notifyListeners();
+  }
+
+  void _removeRemoteTile(String tileId) {
+    final idx = _remoteParticipants.indexWhere((p) => p.userId == tileId);
+    if (idx != -1) {
+      _remoteParticipants.removeAt(idx).dispose();
+      notifyListeners();
+    }
+  }
+
   // Remove the screen-share participant for a given sharer UID
   void removeScreenParticipant(String sharerUid) {
     final screenId = '${sharerUid}_screen';
@@ -887,6 +1153,7 @@ class WebRTCService extends ChangeNotifier {
         _peerConnection!.addTrack(track, _localStream!);
       });
     }
+    await _publishSecondCamera();
 
     _peerConnection!.onIceCandidate = (candidate) {
       _channel!.sink.add(jsonEncode({
@@ -906,17 +1173,25 @@ class WebRTCService extends ChangeNotifier {
       final MediaStream stream = event.streams.first;
       final String trackId = event.track.id!;
 
-      final metadata = _trackMetadata[trackId];
+      final metadata = _trackMetadata[trackId] ?? _trackMetadata[stream.id];
       final String userId = metadata?['userId'] ?? 'unknown_user';
       final String username = metadata?['username'] ?? 'User ($userId)';
+
+      if (metadata?['source'] == secondCameraSource &&
+          event.track.kind == 'video') {
+        await _addRemoteSecondCamera(userId, username, event.track, stream);
+        return;
+      }
 
       // Check if participant already exists in room, and merge track (audio+video)
       final existingIndex =
           _remoteParticipants.indexWhere((p) => p.userId == userId);
 
       if (existingIndex != -1) {
-        // A second video track from this user is their screen share
-        if (event.track.kind == 'video') {
+        // A video track from another stream of this user is their screen
+        // share (the main camera shares its stream with the mic).
+        if (event.track.kind == 'video' &&
+            _remoteParticipants[existingIndex].stream.id != stream.id) {
           final screenId = '${userId}_screen';
           final screenExists =
               _remoteParticipants.any((p) => p.userId == screenId);
@@ -983,6 +1258,7 @@ class WebRTCService extends ChangeNotifier {
         _peerConnection!.addTrack(track, _localStream!);
       });
     }
+    await _publishSecondCamera();
 
     _peerConnection!.onIceCandidate = (candidate) {
       _channel!.sink.add(jsonEncode({
@@ -1001,6 +1277,13 @@ class WebRTCService extends ChangeNotifier {
     _peerConnection!.onTrack = (RTCTrackEvent event) async {
       if (event.streams.isEmpty) return;
       final MediaStream stream = event.streams.first;
+
+      if (_p2pTrackSources[stream.id] == secondCameraSource &&
+          event.track.kind == 'video') {
+        await _addRemoteSecondCamera(
+            targetUserId, _p2pPartnerName ?? 'Partner', event.track, stream);
+        return;
+      }
 
       // Set the camera stream ID on the first track/stream we receive
       _p2pCameraStreamId ??= stream.id;
@@ -1123,6 +1406,12 @@ class WebRTCService extends ChangeNotifier {
         _remoteParticipants.indexWhere((p) => p.userId == screenId);
     if (screenIndex != -1) {
       _remoteParticipants.removeAt(screenIndex).dispose();
+      changed = true;
+    }
+    final cam2Index = _remoteParticipants
+        .indexWhere((p) => p.userId == '$userId$secondCameraSuffix');
+    if (cam2Index != -1) {
+      _remoteParticipants.removeAt(cam2Index).dispose();
       changed = true;
     }
     if (changed) notifyListeners();
@@ -1290,6 +1579,12 @@ class WebRTCService extends ChangeNotifier {
     _p2pCameraStreamId = null;
     _queuedCandidates.clear();
     _localStreamFuture = null;
+    _p2pTrackSources.clear();
+    _signalQueue = Future.value();
+    if (_sfuPeerConnectionReady?.isCompleted == false) {
+      _sfuPeerConnectionReady!.complete();
+    }
+    _sfuPeerConnectionReady = null;
 
     for (var p in _remoteParticipants) {
       p.dispose();
@@ -1321,6 +1616,18 @@ class WebRTCService extends ChangeNotifier {
       _screenRenderer!.srcObject = null;
       _screenRenderer!.dispose();
       _screenRenderer = null;
+    }
+
+    if (_secondCamStream != null) {
+      _secondCamStream!.getTracks().forEach((t) => t.stop());
+      _secondCamStream = null;
+    }
+    _secondCamDeviceId = null;
+    _secondCamSender = null;
+    if (_secondCamRenderer != null) {
+      _secondCamRenderer!.srcObject = null;
+      _secondCamRenderer!.dispose();
+      _secondCamRenderer = null;
     }
 
     _cleanupPeerConnectionOnly();
