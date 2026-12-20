@@ -5,7 +5,7 @@ import 'firestore_values.dart';
 
 // Firestore adapters. Collections:
 //   users/{uid}                         profile
-//   users/{uid}/roomStates/{roomId}     lastReadAt
+//   users/{uid}/roomStates/{roomId}     lastReadAt, hidden
 //   rooms/{roomId}                      room, lobby, call presence
 //   rooms/{roomId}/secrets/keys         chat encryption key
 //   rooms/{roomId}/messages/{id}        chat
@@ -74,6 +74,19 @@ class FirestoreUserRepository implements UserRepository {
         final ts = snap.data()?['lastReadAt'];
         return ts is Timestamp ? ts.toDate() : null;
       });
+
+  @override
+  Stream<Set<String>> watchHiddenRooms(String uid) => _db
+      .collection('users')
+      .doc(uid)
+      .collection('roomStates')
+      .where('hidden', isEqualTo: true)
+      .snapshots()
+      .map((snap) => snap.docs.map((d) => d.id).toSet());
+
+  @override
+  Future<void> setRoomHidden(String uid, String roomId, bool hidden) =>
+      _roomState(uid, roomId).set({'hidden': hidden}, SetOptions(merge: true));
 }
 
 class FirestoreRoomRepository implements RoomRepository {
@@ -115,6 +128,37 @@ class FirestoreRoomRepository implements RoomRepository {
       _room(roomId).update({
         'allowedUserIds': FieldValue.arrayUnion([uid])
       });
+
+  @override
+  Future<void> inviteEmails(String roomId, List<String> emails) =>
+      _room(roomId).update({'invitedEmails': FieldValue.arrayUnion(emails)});
+
+  @override
+  Future<void> uninviteEmail(String roomId, String email) =>
+      _room(roomId).update({
+        'invitedEmails': FieldValue.arrayRemove([email])
+      });
+
+  @override
+  Future<void> deleteRoom(String roomId) async {
+    // Firestore keeps subcollections when a document is deleted, so the chat
+    // and the key go first (the rules check the room's hostId for these).
+    final messages = _room(roomId).collection('messages');
+    while (true) {
+      final page = await messages.limit(400).get();
+      if (page.docs.isEmpty) break;
+      final batch = _db.batch();
+      for (final doc in page.docs) {
+        batch.delete(doc.reference);
+      }
+      await batch.commit();
+    }
+    final secrets = await _room(roomId).collection('secrets').get();
+    for (final doc in secrets.docs) {
+      await doc.reference.delete();
+    }
+    await _room(roomId).delete();
+  }
 
   @override
   Future<void> addJoinRequest(String roomId, Map<String, dynamic> request) =>

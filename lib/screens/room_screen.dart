@@ -8,6 +8,7 @@ import '../backend/ports.dart';
 import '../services/auth_service.dart';
 import '../services/webrtc_service.dart';
 import '../services/chat_encryptor.dart';
+import '../widgets/email_chip_input.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 class RoomScreen extends StatefulWidget {
@@ -28,7 +29,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       text: _buildWsUrl.isNotEmpty ? _buildWsUrl : 'ws://localhost:8080/ws');
   StreamSubscription<String>? _serverConfigSub;
   String _lastAutoWsUrl = '';
-  final _invitesController = TextEditingController(); // Comma-separated emails
+  final _inviteEmails = EmailChipController(); // Guests invited on room creation
 
   late AnimationController _pulseController;
   StreamSubscription<Map<String, dynamic>>? _roomSubscription;
@@ -81,6 +82,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   String _currentView = 'dashboard'; // 'dashboard' or 'room'
   String? _viewingRoomId;
   Stream<List<Map<String, dynamic>>>? _roomsStream;
+  // Channels the signed-in user hid from their list, keyed by uid.
+  Stream<Set<String>>? _hiddenRoomsStream;
+  String? _hiddenRoomsUid;
+  Set<String> _hiddenRooms = {};
   List<Map<String, dynamic>> _mockRooms = [];
   final ValueNotifier<int> _dialogRebuildNotifier = ValueNotifier<int>(0);
 
@@ -197,7 +202,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     _roomController.dispose();
     _usernameController.dispose();
     _wsUrlController.dispose();
-    _invitesController.dispose();
+    _inviteEmails.dispose();
     _roomSubscription?.cancel();
     _lobbySubscription?.cancel();
     _serverConfigSub?.cancel();
@@ -285,7 +290,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   Future<void> _showScheduleMeetingDialog(AuthService auth) async {
     final roomIdController = TextEditingController(
         text: 'room-${Random().nextInt(900000) + 100000}');
-    final inviteesController = TextEditingController();
+    final inviteesController = EmailChipController();
     DateTime selectedDateTime = DateTime.now().add(const Duration(minutes: 30));
     String selectedColor = '#8B5CF6';
 
@@ -318,17 +323,13 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                       decoration: _inputDecoration(Icons.meeting_room),
                     ),
                     const SizedBox(height: 16),
-                    const Text("INVITE EMAILS (COMMA-SEPARATED)",
+                    const Text("INVITE BY EMAIL",
                         style: TextStyle(
                             color: Colors.white38,
                             fontSize: 10,
                             fontWeight: FontWeight.bold)),
                     const SizedBox(height: 6),
-                    TextField(
-                      controller: inviteesController,
-                      style: const TextStyle(color: Colors.white),
-                      decoration: _inputDecoration(Icons.mail_outline),
-                    ),
+                    EmailChipInput(controller: inviteesController),
                     const SizedBox(height: 16),
                     const Text("DATE & TIME",
                         style: TextStyle(
@@ -447,11 +448,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                     final targetRoomId = roomIdController.text.trim();
                     if (targetRoomId.isEmpty) return;
 
-                    final inviteesList = inviteesController.text
-                        .split(',')
-                        .map((e) => e.trim().toLowerCase())
-                        .where((e) => e.isNotEmpty)
-                        .toList();
+                    if (!inviteesController.commitPending()) return;
+                    final inviteesList = inviteesController.emails;
 
                     if (auth.isMockMode) {
                       setState(() {
@@ -502,6 +500,351 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     Clipboard.setData(ClipboardData(text: link));
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text("Invite link copied to clipboard: $link")),
+    );
+  }
+
+  /// Whether the signed-in user hosts [roomId], judged from the room data
+  /// this screen is watching (null data means unknown, so not host).
+  bool _isHostOfRoom(String? roomId, AuthService auth) {
+    final data = _firestoreRoomData;
+    if (auth.isMockMode || data == null || roomId == null) return false;
+    final dataRoomId = data['roomId'] ?? data['id'];
+    return dataRoomId == roomId && data['hostId'] == auth.currentUser?.uid;
+  }
+
+  /// Host only: invite people by email into an existing room (also mid-call).
+  /// Invited people skip the lobby, even when the room is invite-only.
+  Future<void> _showInviteDialog(String roomId, AuthService auth) async {
+    final rooms = _backend.rooms;
+    final chips = EmailChipController();
+    final myEmail = normalizeEmail(auth.currentUser?.email ?? '');
+    bool saving = false;
+
+    await showDialog(
+      context: context,
+      builder: (dialogContext) {
+        return StreamBuilder<Map<String, dynamic>>(
+          stream: rooms.watchRoom(roomId),
+          builder: (context, snap) {
+            final invited =
+                List<String>.from(snap.data?['invitedEmails'] ?? const []);
+            final inviteOnly = snap.data?['inviteOnly'] ?? false;
+            chips.blocked = {
+              for (final email in invited) email: "$email is already invited.",
+              if (myEmail.isNotEmpty)
+                myEmail: "That's your own address; you host this room.",
+            };
+            return StatefulBuilder(
+              builder: (context, setDialogState) {
+                Future<void> send() async {
+                  if (!chips.commitPending()) return;
+                  final fresh =
+                      chips.emails.where((e) => !invited.contains(e)).toList();
+                  if (fresh.isEmpty) {
+                    chips.clear();
+                    return;
+                  }
+                  setDialogState(() => saving = true);
+                  try {
+                    await rooms.inviteEmails(roomId, fresh);
+                    chips.clear();
+                    if (mounted) {
+                      ScaffoldMessenger.of(this.context).showSnackBar(SnackBar(
+                          content: Text(fresh.length == 1
+                              ? "Invited ${fresh.first} to #$roomId."
+                              : "Invited ${fresh.length} people to #$roomId.")));
+                    }
+                  } catch (e) {
+                    debugPrint("Error inviting to $roomId: $e");
+                    if (mounted) {
+                      ScaffoldMessenger.of(this.context).showSnackBar(
+                          const SnackBar(
+                              content: Text(
+                                  "Couldn't save the invites. Check your connection and try again.")));
+                    }
+                  } finally {
+                    if (context.mounted) setDialogState(() => saving = false);
+                  }
+                }
+
+                return AlertDialog(
+                  backgroundColor: const Color(0xFF15141F),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16)),
+                  title: Text("Invite people to #$roomId",
+                      style: const TextStyle(
+                          color: Colors.white, fontWeight: FontWeight.bold)),
+                  content: SizedBox(
+                    width: 440,
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            inviteOnly
+                                ? "This room is invite-only. People you invite here can join right away; everyone else waits in the lobby for you."
+                                : "People you invite here join right away, without waiting in the lobby.",
+                            style: const TextStyle(
+                                color: Colors.white60, fontSize: 12),
+                          ),
+                          const SizedBox(height: 16),
+                          EmailChipInput(controller: chips, autofocus: true),
+                          const SizedBox(height: 20),
+                          Text("INVITED (${invited.length})",
+                              style: const TextStyle(
+                                  color: Colors.white38,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 8),
+                          if (invited.isEmpty)
+                            const Text("Nobody invited yet.",
+                                style: TextStyle(
+                                    color: Colors.white24, fontSize: 12))
+                          else
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final email in invited)
+                                  InputChip(
+                                    label: Text(email,
+                                        style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 12)),
+                                    backgroundColor: const Color(0xFF262438),
+                                    deleteIconColor: Colors.white54,
+                                    deleteButtonTooltipMessage:
+                                        "Cancel invite for $email",
+                                    visualDensity: VisualDensity.compact,
+                                    onDeleted: () => rooms
+                                        .uninviteEmail(roomId, email)
+                                        .catchError((e) => debugPrint(
+                                            "Error removing invite: $e")),
+                                  ),
+                              ],
+                            ),
+                          const SizedBox(height: 12),
+                          const Text(
+                            "No email is sent. Share the room link so they can find it; cancelling an invite doesn't remove someone who already joined.",
+                            style:
+                                TextStyle(color: Colors.white38, fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  actions: [
+                    TextButton.icon(
+                      icon: const Icon(Icons.link,
+                          size: 16, color: Colors.white54),
+                      label: const Text("Copy link",
+                          style: TextStyle(color: Colors.white54)),
+                      onPressed: () => _copyInviteLink(roomId),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(dialogContext),
+                      child: const Text("Done",
+                          style: TextStyle(color: Colors.white54)),
+                    ),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF8B5CF6)),
+                      onPressed: saving ? null : send,
+                      child: saving
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: Colors.white))
+                          : const Text("Invite",
+                              style: TextStyle(color: Colors.white)),
+                    ),
+                  ],
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+    chips.dispose();
+  }
+
+  /// Host only: deletes a channel with its chat history, after confirming.
+  Future<void> _confirmDeleteRoom(
+      String roomId, AuthService auth, WebRTCService webrtc) async {
+    final rooms = _backend.rooms;
+    final myUid = auth.currentUser?.uid;
+    final data = await rooms.getRoom(roomId);
+    if (!mounted || data == null) return;
+    if (data['hostId'] != myUid) return;
+
+    final inCall = List<String>.from(data['activeCallParticipants'] ?? [])
+      ..remove(myUid);
+    if (inCall.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(
+              "People are still in the call in #$roomId. End the call before deleting the channel.")));
+      return;
+    }
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xFF15141F),
+        shape:
+            RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text("Delete #$roomId?",
+            style: const TextStyle(
+                color: Colors.white, fontWeight: FontWeight.bold)),
+        content: const Text(
+          "This removes the channel and its chat history for everyone. It can't be undone.",
+          style: TextStyle(color: Colors.white70),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child:
+                const Text("Cancel", style: TextStyle(color: Colors.white54)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFEF4444)),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text("Delete channel",
+                style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    try {
+      if (webrtc.isJoined && webrtc.roomId == roomId) {
+        await _leaveCall(webrtc, auth);
+      }
+      _roomSubscription?.cancel();
+      _chatSubscription?.cancel();
+      await rooms.deleteRoom(roomId);
+      if (!mounted) return;
+      setState(() {
+        if (_viewingRoomId == roomId) {
+          _viewingRoomId = null;
+          _currentView = 'dashboard';
+          _firestoreRoomData = null;
+        }
+        if (_roomController.text.trim() == roomId) _roomController.clear();
+      });
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text("Deleted #$roomId.")));
+    } catch (e) {
+      debugPrint("Error deleting room $roomId: $e");
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text(
+                "Couldn't delete the channel. Check your connection and try again.")));
+      }
+    }
+  }
+
+  /// Anyone: hides a channel from their own list (until they open it again).
+  Future<void> _hideRoom(String roomId, AuthService auth) async {
+    final uid = auth.currentUser?.uid;
+    if (uid == null || auth.isMockMode) return;
+    try {
+      await _backend.users.setRoomHidden(uid, roomId, true);
+    } catch (e) {
+      debugPrint("Error hiding room $roomId: $e");
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      if (_viewingRoomId == roomId) {
+        _viewingRoomId = null;
+        _currentView = 'dashboard';
+      }
+    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+      content: Text("Hid #$roomId from your list."),
+      action: SnackBarAction(
+        label: "Undo",
+        onPressed: () => _backend.users.setRoomHidden(uid, roomId, false),
+      ),
+    ));
+  }
+
+  /// Opening or joining a hidden channel brings it back to the list.
+  void _unhideRoom(String roomId, AuthService auth) {
+    final uid = auth.currentUser?.uid;
+    if (uid == null || !_hiddenRooms.contains(roomId)) return;
+    _backend.users
+        .setRoomHidden(uid, roomId, false)
+        .catchError((e) => debugPrint("Error showing room $roomId: $e"));
+  }
+
+  /// Channels [uid] hid, as a stream kept across rebuilds.
+  Stream<Set<String>> _hiddenRoomsFor(String uid) {
+    if (_hiddenRoomsStream == null || _hiddenRoomsUid != uid) {
+      _hiddenRoomsUid = uid;
+      _hiddenRoomsStream = _backend.users.watchHiddenRooms(uid);
+    }
+    return _hiddenRoomsStream!;
+  }
+
+  /// Host: invite / delete. Everyone else: hide. Not for DMs or mock mode.
+  Widget _buildChannelMenu(AuthService auth, WebRTCService webrtc) {
+    final roomId = _viewingRoomId;
+    if (roomId == null || _isViewingDM || auth.isMockMode) {
+      return const SizedBox.shrink();
+    }
+    final isHost = _isHostOfRoom(roomId, auth);
+    return PopupMenuButton<String>(
+      tooltip: "Channel options",
+      icon: const Icon(Icons.more_vert, color: Colors.white54),
+      color: const Color(0xFF1E1C2E),
+      onSelected: (value) {
+        switch (value) {
+          case 'invite':
+            _showInviteDialog(roomId, auth);
+          case 'delete':
+            _confirmDeleteRoom(roomId, auth, webrtc);
+          case 'hide':
+            _hideRoom(roomId, auth);
+        }
+      },
+      itemBuilder: (context) => [
+        if (isHost)
+          const PopupMenuItem(
+            value: 'invite',
+            child: ListTile(
+              leading: Icon(Icons.person_add_alt_1, color: Colors.white70),
+              title: Text("Invite people",
+                  style: TextStyle(color: Colors.white)),
+            ),
+          ),
+        const PopupMenuItem(
+          value: 'hide',
+          child: ListTile(
+            leading: Icon(Icons.visibility_off, color: Colors.white70),
+            title: Text("Hide from my list",
+                style: TextStyle(color: Colors.white)),
+          ),
+        ),
+        if (isHost)
+          const PopupMenuItem(
+            value: 'delete',
+            child: ListTile(
+              leading: Icon(Icons.delete_outline, color: Color(0xFFEF4444)),
+              title: Text("Delete channel",
+                  style: TextStyle(color: Color(0xFFEF4444))),
+            ),
+          ),
+      ],
     );
   }
 
@@ -568,6 +911,13 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       return;
     }
 
+    if (!_inviteEmails.commitPending()) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_inviteEmails.error ?? 'Check the invite emails.')),
+      );
+      return;
+    }
+
     setState(() {
       _isConnecting = true;
       _isRejected = false;
@@ -605,6 +955,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       return;
     }
 
+    _unhideRoom(roomId, auth);
+
     // Live Firebase Lobby / Access controls
     try {
       final rooms = _backend.rooms;
@@ -615,11 +967,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
       if (roomData == null) {
         // 1. Current user is Host. Create the room document.
-        final List<String> invitedList = _invitesController.text
-            .split(',')
-            .map((e) => e.trim().toLowerCase())
-            .where((e) => e.isNotEmpty)
-            .toList();
+        final List<String> invitedList = _inviteEmails.emails;
 
         final String generatedKey = ChatEncryptor.generateRandomKey();
         _roomSecretKey = generatedKey;
@@ -1151,6 +1499,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       _setupChatSubscription(roomId, true);
       return;
     }
+    _unhideRoom(roomId, auth);
 
     try {
       final rooms = _backend.rooms;
@@ -1905,6 +2254,20 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
   Widget _buildLiveRoomsList(
       BuildContext context, WebRTCService webrtc, bool isDrawer) {
+    final uid =
+        Provider.of<AuthService>(context, listen: false).currentUser?.uid;
+    if (uid == null) return const SizedBox.shrink();
+    return StreamBuilder<Set<String>>(
+      stream: _hiddenRoomsFor(uid),
+      builder: (context, hiddenSnap) {
+        _hiddenRooms = hiddenSnap.data ?? const {};
+        return _buildVisibleRoomsList(context, webrtc, isDrawer);
+      },
+    );
+  }
+
+  Widget _buildVisibleRoomsList(
+      BuildContext context, WebRTCService webrtc, bool isDrawer) {
     return StreamBuilder<List<Map<String, dynamic>>>(
       stream: _roomsStream,
       builder: (context, snap) {
@@ -1933,6 +2296,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
         final rooms = docs
             .where((r) => (r['type'] ?? '') != 'dm')
+            .where((r) => !_hiddenRooms.contains(r['roomId'] ?? r['id']))
             .toList();
 
         rooms.sort((a, b) {
@@ -2329,6 +2693,17 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                   ],
                 ),
               ),
+              if (_isHostOfRoom(_viewingRoomId, auth) && !_isViewingDM) ...[
+                IconButton(
+                  icon: const Icon(Icons.person_add_alt_1,
+                      color: Colors.white70),
+                  tooltip: "Invite people",
+                  onPressed: () => _showInviteDialog(_viewingRoomId!, auth),
+                ),
+                const SizedBox(width: 4),
+              ],
+              _buildChannelMenu(auth, webrtc),
+              const SizedBox(width: 4),
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF8B5CF6),
@@ -2501,6 +2876,18 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                     constraints: const BoxConstraints(),
                     onPressed: () => _copyInviteLink(service.roomId ?? ''),
                   ),
+                  if (isHost && service.roomId != null) ...[
+                    const SizedBox(width: 10),
+                    IconButton(
+                      icon: const Icon(Icons.person_add_alt_1,
+                          size: 16, color: Colors.white54),
+                      tooltip: "Invite people",
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: () =>
+                          _showInviteDialog(service.roomId!, auth),
+                    ),
+                  ],
                 ],
               ),
               if (service.callType == 'sfu' && _secondsRemaining > 0)
@@ -4184,8 +4571,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                                     setState(() {
                                       _roomController.text = roomId;
                                       if (invitees.isNotEmpty) {
-                                        _invitesController.text =
-                                            invitees.join(', ');
+                                        _inviteEmails.setEmails(invitees);
                                       }
                                     });
                                     ScaffoldMessenger.of(context).showSnackBar(
@@ -4490,7 +4876,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                 // Open scheduling dialog with this date pre-selected
                 final roomIdController = TextEditingController(
                     text: 'room-${Random().nextInt(900000) + 100000}');
-                final inviteesController = TextEditingController();
+                final inviteesController = EmailChipController();
                 DateTime selectedDateTime = DateTime(
                   _selectedCalendarDay.year,
                   _selectedCalendarDay.month,
@@ -4531,18 +4917,13 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                                       _inputDecoration(Icons.meeting_room),
                                 ),
                                 const SizedBox(height: 16),
-                                const Text("INVITE EMAILS (COMMA-SEPARATED)",
+                                const Text("INVITE BY EMAIL",
                                     style: TextStyle(
                                         color: Colors.white38,
                                         fontSize: 10,
                                         fontWeight: FontWeight.bold)),
                                 const SizedBox(height: 6),
-                                TextField(
-                                  controller: inviteesController,
-                                  style: const TextStyle(color: Colors.white),
-                                  decoration:
-                                      _inputDecoration(Icons.mail_outline),
-                                ),
+                                EmailChipInput(controller: inviteesController),
                                 const SizedBox(height: 16),
                                 const Text("DATE & TIME",
                                     style: TextStyle(
@@ -4670,11 +5051,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                                     roomIdController.text.trim();
                                 if (targetRoomId.isEmpty) return;
 
-                                final inviteesList = inviteesController.text
-                                    .split(',')
-                                    .map((e) => e.trim().toLowerCase())
-                                    .where((e) => e.isNotEmpty)
-                                    .toList();
+                                if (!inviteesController.commitPending()) return;
+                                final inviteesList = inviteesController.emails;
 
                                 if (auth.isMockMode) {
                                   setState(() {
@@ -4827,7 +5205,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                           setState(() {
                             _roomController.text = roomId;
                             if (invitees.isNotEmpty) {
-                              _invitesController.text = invitees.join(', ');
+                              _inviteEmails.setEmails(invitees);
                             }
                           });
                           ScaffoldMessenger.of(context).showSnackBar(
@@ -5179,17 +5557,13 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
           // Invited Emails (for lobby approvals bypass)
           if (!authService.isMockMode) ...[
-            const Text("INVITE EMAILS (OPTIONAL, COMMA-SEPARATED)",
+            const Text("INVITE BY EMAIL (OPTIONAL)",
                 style: TextStyle(
                     color: Colors.white38,
                     fontSize: 10,
                     fontWeight: FontWeight.bold)),
             const SizedBox(height: 6),
-            TextField(
-              controller: _invitesController,
-              style: const TextStyle(color: Colors.white),
-              decoration: _inputDecoration(Icons.mail_outline),
-            ),
+            EmailChipInput(controller: _inviteEmails),
             const SizedBox(height: 20),
           ],
 

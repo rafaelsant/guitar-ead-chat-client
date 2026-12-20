@@ -56,6 +56,12 @@ abstract class UserRepository {
 
   /// When [uid] last read [roomId]; null if never (or not yet saved).
   Stream<DateTime?> watchLastReadAt(String uid, String roomId);
+
+  /// Rooms [uid] has hidden from their own channel list.
+  Stream<Set<String>> watchHiddenRooms(String uid);
+
+  /// Hides [roomId] from [uid]'s channel list, or shows it again.
+  Future<void> setRoomHidden(String uid, String roomId, bool hidden);
 }
 
 /// Rooms (lesson channels and DMs), their lobby, call presence and chat key.
@@ -72,6 +78,16 @@ abstract class RoomRepository {
   Future<void> createRoom(String roomId, Map<String, dynamic> data);
 
   Future<void> addAllowedUser(String roomId, String uid);
+
+  /// Adds [emails] (already lowercase) to the room's invite list. Invited
+  /// people skip the lobby, even in an invite-only room. Host only.
+  Future<void> inviteEmails(String roomId, List<String> emails);
+
+  /// Takes [email] off the invite list. Host only.
+  Future<void> uninviteEmail(String roomId, String email);
+
+  /// Deletes the room with its chat messages and encryption key. Host only.
+  Future<void> deleteRoom(String roomId);
 
   /// Puts [request] ({uid, displayName, email}) in the room's lobby.
   Future<void> addJoinRequest(String roomId, Map<String, dynamic> request);
