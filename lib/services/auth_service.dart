@@ -32,6 +32,10 @@ class AuthService extends ChangeNotifier {
   bool _isMockMode = false;
   UserProfile? _currentUser;
   bool _isLoading = false;
+  String? _lastError;
+
+  /// Why the last sign-in failed, in words the user can act on.
+  String? get lastError => _lastError;
 
   AuthService({IdentityProvider? identity, UserRepository? users})
       : _identity = identity,
@@ -73,6 +77,7 @@ class AuthService extends ChangeNotifier {
   // Sign In / Register using Dev mode (Mock) or the identity provider
   Future<bool> signIn(String email, String password, {String? displayName}) async {
     setLoading(true);
+    _lastError = null;
     try {
       if (_isMockMode) {
         // Mock success
@@ -100,6 +105,7 @@ class AuthService extends ChangeNotifier {
       return true;
     } catch (e) {
       debugPrint("Sign in error: $e");
+      _lastError = signInErrorMessage(e);
       setLoading(false);
       return false;
     }
@@ -151,4 +157,30 @@ class AuthService extends ChangeNotifier {
       return false;
     }
   }
+}
+
+/// Maps an identity-provider error to a message the user can act on.
+/// Matches on the error code text so this file stays provider-agnostic.
+String signInErrorMessage(Object error) {
+  final text = error.toString();
+  if (text.contains('email-already-in-use') ||
+      text.contains('wrong-password') ||
+      text.contains('invalid-credential')) {
+    return 'Wrong password for this email.';
+  }
+  if (text.contains('weak-password')) {
+    return 'Password must be at least 6 characters.';
+  }
+  if (text.contains('invalid-email')) return 'That email address is not valid.';
+  if (text.contains('too-many-requests')) {
+    return 'Too many attempts. Wait a few minutes and try again.';
+  }
+  if (text.contains('network-request-failed')) {
+    return 'No connection to the sign-in service. Check your internet.';
+  }
+  if (text.contains('operation-not-allowed')) {
+    return 'Email sign-in is turned off for this app.';
+  }
+  if (text.contains('user-disabled')) return 'This account has been disabled.';
+  return 'Sign-in failed: $text';
 }
