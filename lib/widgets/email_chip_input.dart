@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../theme/app_theme.dart';
 
 // Email entry as chips: type or paste addresses, and each one becomes a chip
 // once it is followed by a comma, space, semicolon or Enter (or the field
@@ -168,11 +169,11 @@ class _EmailChipInputState extends State<EmailChipInput> {
 
   @override
   Widget build(BuildContext context) {
-    const accent = Color(0xFF8B5CF6);
+    const accent = AppColors.primary;
     final hasError = _c.error != null;
     final borderColor = hasError
-        ? Colors.redAccent
-        : (_focus.hasFocus ? accent : const Color(0xFF262438));
+        ? AppColors.danger
+        : (_focus.hasFocus ? accent : AppColors.outline);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -183,9 +184,9 @@ class _EmailChipInputState extends State<EmailChipInput> {
             width: double.infinity,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
-              color: const Color(0xFF1E1C2E),
+              color: AppColors.surfaceRaised,
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: borderColor, width: 1.5),
+              border: Border.all(color: borderColor),
             ),
             child: Wrap(
               spacing: 6,
@@ -195,13 +196,13 @@ class _EmailChipInputState extends State<EmailChipInput> {
                 const Padding(
                   padding: EdgeInsets.only(right: 2),
                   child: Icon(Icons.mail_outline,
-                      color: Colors.white38, size: 18),
+                      color: AppColors.textMuted, size: 18),
                 ),
                 for (final email in _c.emails)
                   InputChip(
                     label: Text(email,
                         style: const TextStyle(
-                            color: Colors.white, fontSize: 12)),
+                            color: Colors.white, fontSize: 13)),
                     backgroundColor: accent.withOpacity(0.2),
                     side: BorderSide(color: accent.withOpacity(0.5)),
                     deleteIconColor: Colors.white70,
@@ -222,9 +223,13 @@ class _EmailChipInputState extends State<EmailChipInput> {
                       style: const TextStyle(color: Colors.white, fontSize: 14),
                       decoration: InputDecoration(
                         isDense: true,
+                        filled: false,
                         border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        contentPadding: const EdgeInsets.symmetric(vertical: 10),
                         hintText: _c.emails.isEmpty ? widget.hintText : null,
-                        hintStyle: const TextStyle(color: Colors.white24),
+                        hintStyle: const TextStyle(color: AppColors.textMuted),
                       ),
                       onChanged: _onChanged,
                       onSubmitted: (_) {
@@ -243,8 +248,8 @@ class _EmailChipInputState extends State<EmailChipInput> {
           child: Text(
             _c.error ?? 'Press Enter or comma after each address.',
             style: TextStyle(
-                color: hasError ? Colors.redAccent : Colors.white38,
-                fontSize: 11),
+                color: hasError ? AppColors.danger : AppColors.textMuted,
+                fontSize: 12),
           ),
         ),
       ],
