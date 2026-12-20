@@ -156,6 +156,9 @@ ThemeData buildAppTheme() {
     onSurface: AppColors.textPrimary,
     onSurfaceVariant: AppColors.textSecondary,
     surfaceContainerHighest: AppColors.surfaceRaised,
+    // Dialogs use this colour in Material 3. Set here rather than with a
+    // dialog theme, whose class name differs between Flutter versions.
+    surfaceContainerHigh: AppColors.surface,
     outline: AppColors.outline,
     outlineVariant: AppColors.outline,
     error: AppColors.danger,
@@ -220,10 +223,6 @@ ThemeData buildAppTheme() {
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(foregroundColor: AppColors.primaryText),
-    ),
-    dialogTheme: const DialogThemeData(
-      backgroundColor: AppColors.surface,
-      surfaceTintColor: Colors.transparent,
     ),
     popupMenuTheme: const PopupMenuThemeData(
       color: AppColors.surfaceRaised,
