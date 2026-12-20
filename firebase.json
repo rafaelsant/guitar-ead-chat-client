@@ -1,1 +1,31 @@
-{"firestore":{"rules":"firebase/firestore.rules","indexes":"firebase/firestore.indexes.json"},"flutter":{"platforms":{"dart":{"lib/firebase_options.dart":{"projectId":"guitar-ead-chat","configurations":{"web":"1:27096592544:web:92ea43b2a5af25ef17d9c5"}}}}}}
+{
+  "firestore": {
+    "rules": "firebase/firestore.rules",
+    "indexes": "firebase/firestore.indexes.json"
+  },
+  "flutter": {
+    "platforms": {
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "guitar-ead-chat",
+          "configurations": {
+            "web": "1:27096592544:web:92ea43b2a5af25ef17d9c5"
+          }
+        }
+      }
+    }
+  },
+  "hosting": {
+    "public": "build/web",
+    "ignore": [
+      "firebase.json",
+      "**/.*"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}

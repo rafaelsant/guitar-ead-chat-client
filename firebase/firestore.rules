@@ -12,6 +12,13 @@ service cloud.firestore {
       return request.auth.uid == userId;
     }
 
+    // Server discovery: the signaling server (Admin SDK, bypasses rules)
+    // writes config/server.wsUrl; signed-in users only read it.
+    match /config/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
     // Rules for user profiles
     // Any authenticated user may read profiles for DM user search.
     // Writes remain owner-only (LGPD minimisation).

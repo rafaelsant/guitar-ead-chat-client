@@ -20,8 +20,14 @@ class RoomScreen extends StatefulWidget {
 class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   final _roomController = TextEditingController(text: 'musicians-lounge');
   final _usernameController = TextEditingController();
-  final _wsUrlController =
-      TextEditingController(text: 'ws://localhost:8080/ws');
+  // Server URL: a build can pin it with --dart-define=SERVER_WS_URL=wss://.../ws.
+  // Otherwise the app follows Firestore config/server.wsUrl, which the server
+  // writes on start (its Cloudflare tunnel URL changes when it restarts).
+  static const _buildWsUrl = String.fromEnvironment('SERVER_WS_URL');
+  final _wsUrlController = TextEditingController(
+      text: _buildWsUrl.isNotEmpty ? _buildWsUrl : 'ws://localhost:8080/ws');
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _serverConfigSub;
+  String _lastAutoWsUrl = '';
   final _invitesController = TextEditingController(); // Comma-separated emails
 
   late AnimationController _pulseController;
@@ -156,7 +162,29 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       if (_meetingsSubscription == null) {
         _listenToScheduledMeetings(auth);
       }
+      if (!auth.isMockMode && _buildWsUrl.isEmpty && _serverConfigSub == null) {
+        _followServerUrl();
+      }
     }
+  }
+
+  // Keeps the server URL field in sync with Firestore config/server.wsUrl,
+  // unless the user has typed their own URL.
+  void _followServerUrl() {
+    _lastAutoWsUrl = _wsUrlController.text;
+    _serverConfigSub = FirebaseFirestore.instance
+        .collection('config')
+        .doc('server')
+        .snapshots()
+        .listen((snap) {
+      final url = snap.data()?['wsUrl'];
+      if (url is String &&
+          url.isNotEmpty &&
+          _wsUrlController.text == _lastAutoWsUrl) {
+        _wsUrlController.text = url;
+        _lastAutoWsUrl = url;
+      }
+    }, onError: (e) => debugPrint('Error reading config/server: $e'));
   }
 
   @override
@@ -168,6 +196,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     _wsUrlController.dispose();
     _invitesController.dispose();
     _roomSubscription?.cancel();
+    _serverConfigSub?.cancel();
     _sessionCountdownTimer?.cancel();
     _chatSubscription?.cancel();
     _meetingsSubscription?.cancel();
