@@ -37,6 +37,7 @@ jobs:
       - uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          # `firebase init hosting:github` names the secret FIREBASE_SERVICE_ACCOUNT_GUITAR_EAD_CHAT.
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_GUITAR_EAD_CHAT || secrets.FIREBASE_SERVICE_ACCOUNT }}
           projectId: guitar-ead-chat
           channelId: live
