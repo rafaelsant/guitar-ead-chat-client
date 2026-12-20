@@ -10,6 +10,8 @@ import 'firebase_options.dart';
 import 'screens/room_screen.dart';
 import 'services/auth_service.dart';
 import 'services/webrtc_service.dart';
+import 'theme/app_theme.dart';
+import 'widgets/chordchat_logo.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -58,13 +60,9 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Guitar EAD Chat',
+      title: 'ChordChat',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF0F0E17),
-        primarySwatch: Colors.deepPurple,
-      ),
+      theme: buildAppTheme(),
       home: const MainGate(),
     );
   }
@@ -91,10 +89,11 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final _emailController = TextEditingController(text: 'musician1@ead.com');
-  final _passwordController = TextEditingController(text: 'secret123');
-  final _nameController = TextEditingController(text: 'Hendrix');
+  final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
+  final _nameController = TextEditingController();
   bool _isSignUp = false;
+  bool _showPassword = false;
 
   @override
   void dispose() {
@@ -104,6 +103,20 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  Future<void> _submit(AuthService auth) async {
+    if (auth.isLoading) return;
+    final success = await auth.signIn(
+      _emailController.text.trim(),
+      _passwordController.text.trim(),
+      displayName: _isSignUp ? _nameController.text.trim() : null,
+    );
+    if (!success && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(auth.lastError ?? "Couldn't sign you in. Try again.")),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final auth = Provider.of<AuthService>(context);
@@ -111,177 +124,158 @@ class _LoginScreenState extends State<LoginScreen> {
     return Scaffold(
       body: Container(
         decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [Color(0xFF0F0E17), Color(0xFF1B112B)],
+          gradient: RadialGradient(
+            center: Alignment(0, -0.6),
+            radius: 1.1,
+            colors: [Color(0xFF1D1333), AppColors.background],
           ),
         ),
         child: Center(
           child: SingleChildScrollView(
-            child: Padding(
-              padding: const EdgeInsets.all(24.0),
-              child: Container(
-                constraints: const BoxConstraints(maxWidth: 400),
-                padding: const EdgeInsets.all(32),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF15141F).withOpacity(0.85),
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(color: const Color(0xFF262438), width: 1.5),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.5),
-                      blurRadius: 30,
-                      offset: const Offset(0, 10),
-                    )
-                  ],
-                ),
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 400),
+              child: AutofillGroup(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // Connection Mode Status Badge
+                    const Center(child: ChordChatWordmark(markSize: 56, fontSize: 26)),
+                    const SizedBox(height: 12),
+                    const Text(
+                      "Live guitar lessons that sound like you're in the room.",
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: AppColors.textSecondary, fontSize: 15, height: 1.4),
+                    ),
+                    const SizedBox(height: 32),
+                    Container(
+                      padding: const EdgeInsets.all(28),
+                      decoration: BoxDecoration(
+                        color: AppColors.surface,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: AppColors.outline),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withOpacity(0.4),
+                            blurRadius: 40,
+                            offset: const Offset(0, 16),
+                          )
+                        ],
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  _isSignUp ? "Create your account" : "Sign in",
+                                  style: const TextStyle(
+                                    color: AppColors.textPrimary,
+                                    fontSize: 22,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              // Only shown when Firebase isn't configured, so
+                              // developers know accounts are local-only.
+                              if (auth.isMockMode)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.warning.withOpacity(0.12),
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(color: AppColors.warning.withOpacity(0.4)),
+                                  ),
+                                  child: const Text(
+                                    "Offline demo",
+                                    style: TextStyle(
+                                      color: AppColors.warningText,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 24),
+                          if (_isSignUp) ...[
+                            TextField(
+                              controller: _nameController,
+                              autofillHints: const [AutofillHints.name],
+                              textInputAction: TextInputAction.next,
+                              decoration: const InputDecoration(
+                                labelText: "Your name",
+                                prefixIcon: Icon(Icons.person_outline),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                          ],
+                          TextField(
+                            controller: _emailController,
+                            keyboardType: TextInputType.emailAddress,
+                            autofillHints: const [AutofillHints.email],
+                            textInputAction: TextInputAction.next,
+                            decoration: const InputDecoration(
+                              labelText: "Email",
+                              prefixIcon: Icon(Icons.mail_outline),
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          TextField(
+                            controller: _passwordController,
+                            obscureText: !_showPassword,
+                            autofillHints: [
+                              _isSignUp ? AutofillHints.newPassword : AutofillHints.password
+                            ],
+                            onSubmitted: (_) => _submit(auth),
+                            decoration: InputDecoration(
+                              labelText: "Password",
+                              prefixIcon: const Icon(Icons.lock_outline),
+                              suffixIcon: IconButton(
+                                tooltip: _showPassword ? "Hide password" : "Show password",
+                                icon: Icon(_showPassword
+                                    ? Icons.visibility_off_outlined
+                                    : Icons.visibility_outlined),
+                                onPressed: () => setState(() => _showPassword = !_showPassword),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 24),
+                          SizedBox(
+                            height: 50,
+                            child: ElevatedButton(
+                              onPressed: auth.isLoading ? null : () => _submit(auth),
+                              child: auth.isLoading
+                                  ? const SizedBox(
+                                      width: 22,
+                                      height: 22,
+                                      child: CircularProgressIndicator(
+                                          color: Colors.white, strokeWidth: 2.5),
+                                    )
+                                  : Text(_isSignUp ? "Create account" : "Sign in"),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 16),
                     Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        const Text(
-                          "GUITAR EAD CHAT",
-                          style: TextStyle(
-                            color: Color(0xFFD53F8C),
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 1.5,
-                          ),
+                        Text(
+                          _isSignUp ? "Already have an account?" : "New to ChordChat?",
+                          style: const TextStyle(color: AppColors.textSecondary, fontSize: 14),
                         ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: auth.isMockMode
-                                ? const Color(0xFFD97706).withOpacity(0.15)
-                                : const Color(0xFF10B981).withOpacity(0.15),
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: auth.isMockMode
-                                  ? const Color(0xFFD97706).withOpacity(0.4)
-                                  : const Color(0xFF10B981).withOpacity(0.4),
-                            ),
-                          ),
+                        TextButton(
+                          onPressed: () => setState(() => _isSignUp = !_isSignUp),
                           child: Text(
-                            auth.isMockMode ? "LOCAL DEV MODE" : "FIREBASE: SP",
-                            style: TextStyle(
-                              color: auth.isMockMode ? const Color(0xFFFBBF24) : const Color(0xFF34D399),
-                              fontSize: 9,
-                              fontWeight: FontWeight.w800,
-                            ),
+                            _isSignUp ? "Sign in" : "Create an account",
+                            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                           ),
                         ),
                       ],
-                    ),
-                    const SizedBox(height: 20),
-
-                    // Welcome Text
-                    Text(
-                      _isSignUp ? "Create Account" : "Welcome Back",
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 28,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      _isSignUp ? "Sign up to start sharing high-quality raw audio" : "Log in to join your session",
-                      style: const TextStyle(color: Colors.white60, fontSize: 13),
-                    ),
-                    const SizedBox(height: 32),
-
-                    // Register name field if signing up
-                    if (_isSignUp) ...[
-                      const Text("DISPLAY NAME", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 6),
-                      TextField(
-                        controller: _nameController,
-                        style: const TextStyle(color: Colors.white),
-                        decoration: _inputDecoration(Icons.person),
-                      ),
-                      const SizedBox(height: 16),
-                    ],
-
-                    // Email Input
-                    const Text("EMAIL ADDRESS", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 6),
-                    TextField(
-                      controller: _emailController,
-                      style: const TextStyle(color: Colors.white),
-                      decoration: _inputDecoration(Icons.email),
-                    ),
-                    const SizedBox(height: 16),
-
-                    // Password Input
-                    const Text("PASSWORD", style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 6),
-                    TextField(
-                      controller: _passwordController,
-                      obscureText: true,
-                      style: const TextStyle(color: Colors.white),
-                      decoration: _inputDecoration(Icons.lock),
-                    ),
-                    const SizedBox(height: 32),
-
-                    // Login Button
-                    SizedBox(
-                      width: double.infinity,
-                      height: 52,
-                      child: ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF8B5CF6),
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          elevation: 0,
-                        ),
-                        onPressed: auth.isLoading
-                            ? null
-                            : () async {
-                                final success = await auth.signIn(
-                                  _emailController.text.trim(),
-                                  _passwordController.text.trim(),
-                                  displayName: _isSignUp ? _nameController.text.trim() : null,
-                                );
-                                if (!success && mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text(auth.lastError ?? "Sign-in failed.")),
-                                  );
-                                }
-                              },
-                        child: auth.isLoading
-                            ? const SizedBox(
-                                width: 24,
-                                height: 24,
-                                child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
-                              )
-                            : Text(
-                                _isSignUp ? "SIGN UP" : "SIGN IN",
-                                style: const TextStyle(fontWeight: FontWeight.bold, letterSpacing: 1.2),
-                              ),
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-
-                    // Mode Toggle Action
-                    Center(
-                      child: TextButton(
-                        onPressed: () {
-                          setState(() {
-                            _isSignUp = !_isSignUp;
-                          });
-                        },
-                        child: Text(
-                          _isSignUp ? "Already have an account? Sign In" : "Don't have an account? Sign Up",
-                          style: const TextStyle(color: Color(0xFFC4B5FD)),
-                        ),
-                      ),
                     ),
                   ],
                 ),
@@ -290,23 +284,6 @@ class _LoginScreenState extends State<LoginScreen> {
           ),
         ),
       ),
-    );
-  }
-
-  InputDecoration _inputDecoration(IconData icon) {
-    return InputDecoration(
-      prefixIcon: Icon(icon, color: const Color(0xFF8B5CF6).withOpacity(0.6)),
-      filled: true,
-      fillColor: const Color(0xFF1E1C2E),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: BorderSide.none,
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: const BorderSide(color: Color(0xFF8B5CF6), width: 1.5),
-      ),
-      contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 20),
     );
   }
 }
