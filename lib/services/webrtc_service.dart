@@ -319,6 +319,20 @@ class WebRTCService extends ChangeNotifier {
       ChannelMixer.isSupported &&
       (_inputChannelCount >= 2 || _audioDevices.length >= 2);
 
+  /// True when the voice device captures at phone quality (16 kHz or less),
+  /// typically a Bluetooth headset mic: opening it also switches the
+  /// headphones to hands-free mode, so everything heard there degrades too.
+  bool get voiceInputIsPhoneQuality {
+    final track = _rawAudioTrack;
+    if (track == null) return false;
+    try {
+      final rate = track.getSettings()['sampleRate'];
+      return rate is num && rate > 0 && rate <= 16000;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Whether this browser can mix inputs (per-input noise suppression,
   /// separate instrument device).
   bool get channelMixerSupported => ChannelMixer.isSupported;
