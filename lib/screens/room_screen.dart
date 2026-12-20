@@ -32,6 +32,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
   late AnimationController _pulseController;
   StreamSubscription<Map<String, dynamic>>? _roomSubscription;
+  // Guest waiting in the lobby: watches for the host's approval. Kept apart
+  // from _roomSubscription, which _listenToRoomState replaces right after.
+  StreamSubscription<Map<String, dynamic>>? _lobbySubscription;
 
   // Pre-join Call Configuration
   String _selectedCallType = 'sfu'; // 'p2p' or 'sfu'
@@ -159,7 +162,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final auth = Provider.of<AuthService>(context, listen: false);
+    // listen: true so this runs again once auth finishes restoring a session.
+    final auth = Provider.of<AuthService>(context);
     if (auth.isAuthenticated) {
       if (!auth.isMockMode && _roomsStream == null) {
         _roomsStream = _backend.rooms.watchRooms();
@@ -195,6 +199,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     _wsUrlController.dispose();
     _invitesController.dispose();
     _roomSubscription?.cancel();
+    _lobbySubscription?.cancel();
     _serverConfigSub?.cancel();
     _sessionCountdownTimer?.cancel();
     _chatSubscription?.cancel();
@@ -695,7 +700,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           });
 
           // Listen to room updates
-          _roomSubscription =
+          _lobbySubscription =
               rooms.watchRoom(roomId).listen((updatedData) async {
             final updatedAllowed =
                 List<String>.from(updatedData['allowedUserIds'] ?? []);
@@ -704,7 +709,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
             // Check if allowed
             if (updatedAllowed.contains(myUid)) {
-              _roomSubscription?.cancel();
+              _lobbySubscription?.cancel();
               setState(() {
                 _isWaitingForApproval = false;
                 _isConnecting = false;
@@ -716,7 +721,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               final stillPending =
                   updatedPending.any((req) => req['uid'] == myUid);
               if (!stillPending && !updatedAllowed.contains(myUid)) {
-                _roomSubscription?.cancel();
+                _lobbySubscription?.cancel();
                 setState(() {
                   _isWaitingForApproval = false;
                   _isRejected = true;
@@ -981,12 +986,14 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               onSelected: (value) async {
                 if (value == 'logout') {
                   _roomSubscription?.cancel();
+                  _lobbySubscription?.cancel();
                   await webrtc.leave();
                   await auth.signOut();
                 } else if (value == 'delete_account') {
                   final confirm = await _showDeleteAccountConfirmation();
                   if (confirm == true) {
                     _roomSubscription?.cancel();
+                    _lobbySubscription?.cancel();
                     await webrtc.leave();
                     final deleted = await auth.deleteAccount();
                     if (deleted && mounted) {
@@ -2393,6 +2400,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             TextButton(
               onPressed: () {
                 _roomSubscription?.cancel();
+                _lobbySubscription?.cancel();
                 setState(() {
                   _isWaitingForApproval = false;
                   _isConnecting = false;
@@ -6132,6 +6140,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
   Future<void> _leaveCall(WebRTCService service, AuthService auth) async {
     final roomId = service.roomId;
     _roomSubscription?.cancel();
+    _lobbySubscription?.cancel();
     if (service.isScreenSharing) {
       await _stopScreenShare(service, auth);
     }
