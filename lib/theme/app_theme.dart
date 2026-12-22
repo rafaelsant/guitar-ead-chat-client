@@ -231,6 +231,7 @@ ThemeData buildAppTheme() {
     snackBarTheme: const SnackBarThemeData(
       backgroundColor: AppColors.surfaceRaised,
       contentTextStyle: TextStyle(color: AppColors.textPrimary, fontSize: 14),
+      actionTextColor: AppColors.primaryText,
       behavior: SnackBarBehavior.floating,
     ),
     tooltipTheme: TooltipThemeData(
