@@ -1343,8 +1343,8 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             Expanded(
               child: Scaffold(
                 backgroundColor: Colors.transparent,
-                appBar: _buildAppBar(authService, webrtcService,
-                    showHeaderBrand: false),
+                // No top bar on wide screens: each view has its own header,
+                // and notifications + account sit in the sidebar footer.
                 body: _buildMainContent(authService, webrtcService),
               ),
             ),
@@ -1400,29 +1400,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             child: PopupMenuButton<String>(
               offset: const Offset(0, 50),
               color: AppColors.surfaceRaised,
-              onSelected: (value) async {
-                if (value == 'logout') {
-                  _roomSubscription?.cancel();
-                  _lobbySubscription?.cancel();
-                  await webrtc.leave();
-                  await auth.signOut();
-                } else if (value == 'delete_account') {
-                  final confirm = await _showDeleteAccountConfirmation();
-                  if (confirm == true) {
-                    _roomSubscription?.cancel();
-                    _lobbySubscription?.cancel();
-                    await webrtc.leave();
-                    final deleted = await auth.deleteAccount();
-                    if (deleted && mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                            content:
-                                Text("Account completely erased under LGPD.")),
-                      );
-                    }
-                  }
-                }
-              },
+              onSelected: (value) => _onAccountMenu(value, auth, webrtc),
               child: Chip(
                 backgroundColor: AppColors.surfaceRaised,
                 avatar: CircleAvatar(
@@ -1441,35 +1419,62 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                   style: const TextStyle(color: Colors.white),
                 ),
               ),
-              itemBuilder: (context) => [
-                const PopupMenuItem<String>(
-                  value: 'logout',
-                  child: Row(
-                    children: [
-                      Icon(Icons.logout, color: Colors.white70, size: 18),
-                      SizedBox(width: 8),
-                      Text("Logout", style: TextStyle(color: Colors.white)),
-                    ],
-                  ),
-                ),
-                const PopupMenuItem<String>(
-                  value: 'delete_account',
-                  child: Row(
-                    children: [
-                      Icon(Icons.delete_forever,
-                          color: AppColors.danger, size: 18),
-                      SizedBox(width: 8),
-                      Text("Delete Account",
-                          style: TextStyle(color: AppColors.dangerText)),
-                    ],
-                  ),
-                ),
-              ],
+              itemBuilder: (context) => _accountMenuItems(),
             ),
           ),
       ],
     );
   }
+
+  Future<void> _onAccountMenu(
+      String value, AuthService auth, WebRTCService webrtc) async {
+    if (value == 'logout') {
+      _roomSubscription?.cancel();
+      _lobbySubscription?.cancel();
+      await _leaveCall(webrtc, auth);
+      await auth.signOut();
+    } else if (value == 'delete_account') {
+      final confirm = await _showDeleteAccountConfirmation();
+      if (confirm == true) {
+        _roomSubscription?.cancel();
+        _lobbySubscription?.cancel();
+        await webrtc.leave();
+        final deleted = await auth.deleteAccount();
+        if (deleted && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+                content:
+                    Text("Your account and its data were deleted.")),
+          );
+        }
+      }
+    }
+  }
+
+  List<PopupMenuEntry<String>> _accountMenuItems() => [
+      const PopupMenuItem<String>(
+        value: 'logout',
+        child: Row(
+          children: [
+            Icon(Icons.logout, color: Colors.white70, size: 18),
+            SizedBox(width: 8),
+            Text("Sign out", style: TextStyle(color: Colors.white)),
+          ],
+        ),
+      ),
+      const PopupMenuItem<String>(
+        value: 'delete_account',
+        child: Row(
+          children: [
+            Icon(Icons.delete_forever,
+                color: AppColors.danger, size: 18),
+            SizedBox(width: 8),
+            Text("Delete account",
+                style: TextStyle(color: AppColors.dangerText)),
+          ],
+        ),
+      ),
+      ];
 
   Future<bool?> _showDeleteAccountConfirmation() {
     return showDialog<bool>(
@@ -2110,18 +2115,6 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
             child: ListView(
               padding: const EdgeInsets.symmetric(vertical: 16),
               children: [
-                // Workspace Menu Section
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  child: Text(
-                    "WORKSPACE",
-                    style: TextStyle(
-                        color: AppColors.textMuted,
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        letterSpacing: 1.5),
-                  ),
-                ),
                 _buildSidebarItem(
                   icon: Icons.home_outlined,
                   title: "Home",
@@ -2212,11 +2205,9 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
           // User Profile Card at Bottom
           if (auth.currentUser != null)
             Container(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
               decoration: const BoxDecoration(
-                color: AppColors.surfaceRaised,
-                border: Border(
-                    top: BorderSide(color: AppColors.outline, width: 1.5)),
+                border: Border(top: BorderSide(color: AppColors.outline)),
               ),
               child: Row(
                 children: [
@@ -2260,15 +2251,23 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                       ],
                     ),
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.logout,
-                        color: Colors.white54, size: 18),
-                    tooltip: "Logout",
-                    onPressed: () async {
+                  if (!isDrawer)
+                    IconButton(
+                      icon: const Icon(Icons.notifications_outlined,
+                          color: AppColors.textSecondary, size: 20),
+                      tooltip: "Notifications",
+                      onPressed: () => _openNotificationsPanel(context, auth),
+                    ),
+                  PopupMenuButton<String>(
+                    tooltip: "Account",
+                    icon: const Icon(Icons.more_horiz,
+                        color: AppColors.textSecondary, size: 20),
+                    color: AppColors.surfaceRaised,
+                    onSelected: (value) {
                       if (isDrawer) Navigator.pop(context);
-                      await _leaveCall(webrtc, auth);
-                      await auth.signOut();
+                      _onAccountMenu(value, auth, webrtc);
                     },
+                    itemBuilder: (context) => _accountMenuItems(),
                   ),
                 ],
               ),
@@ -2960,6 +2959,15 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                     },
                   ),
                   const SizedBox(width: 8),
+                  // The call view has no top bar, so its header names the room.
+                  Text(
+                    "#${service.roomId ?? ''}",
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(width: 10),
                   const Text(
                     "Live",
                     style: TextStyle(
@@ -3816,110 +3824,105 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       decoration: BoxDecoration(
         color: AppColors.surfaceRaised,
         borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.outline),
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(15),
         child: Stack(
           children: [
             RTCVideoView(p.renderer,
                 objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain),
 
-            // Info overlay with Volume Slider (or screen share label)
+            // Name tag (and volume) as a compact pill in the corner, so it
+            // doesn't cover the bottom of the picture, where the hands often are.
             Positioned(
-              bottom: 0,
-              left: 0,
-              right: 0,
+              left: isSmall ? 6 : 10,
+              bottom: isSmall ? 6 : 10,
+              right: isSmall ? 6 : null,
               child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                color: Colors.black.withOpacity(0.6),
-                child: Column(
+                padding: EdgeInsets.symmetric(
+                    horizontal: isSmall ? 6 : 10, vertical: isSmall ? 3 : 4),
+                decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(0.6),
+                  borderRadius: BorderRadius.circular(AppRadius.sm),
+                ),
+                child: Row(
                   mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        if (isScreenTile)
-                          Icon(Icons.screen_share,
-                              color: AppColors.primary,
-                              size: isSmall ? 9 : 12),
-                        if (isScreenTile) const SizedBox(width: 4),
-                        if (isSecondCamTile)
-                          Icon(Icons.back_hand,
-                              color: AppColors.primary,
-                              size: isSmall ? 9 : 12),
-                        if (isSecondCamTile) const SizedBox(width: 4),
-                        Expanded(
-                          child: Text(
-                            isScreenTile
-                                ? '${p.username} (Screen)'
-                                : isSecondCamTile
-                                    ? '${p.username} (Picking hand)'
-                                    : p.username,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                color: Colors.white,
-                                fontSize: isSmall ? 12 : 13,
-                                fontWeight: FontWeight.bold),
+                    if (isScreenTile || isSecondCamTile) ...[
+                      Icon(
+                          isScreenTile
+                              ? Icons.screen_share_outlined
+                              : Icons.back_hand_outlined,
+                          color: AppColors.primarySoft,
+                          size: isSmall ? 13 : 15),
+                      const SizedBox(width: 5),
+                    ],
+                    Flexible(
+                      child: Text(
+                        isScreenTile
+                            ? "${p.username}'s screen"
+                            : isSecondCamTile
+                                ? '${p.username} · picking hand'
+                                : p.username,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: isSmall ? 12 : 13,
+                            fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (!isVideoOnlyTile && p.volume == 0) ...[
+                      const SizedBox(width: 6),
+                      Icon(Icons.volume_off,
+                          color: AppColors.dangerText, size: isSmall ? 13 : 15),
+                    ],
+                    if (!isSmall && !isVideoOnlyTile) ...[
+                      const SizedBox(width: 8),
+                      Icon(
+                        p.volume == 0
+                            ? Icons.volume_off
+                            : (p.volume < 0.4
+                                ? Icons.volume_mute
+                                : (p.volume < 0.9
+                                    ? Icons.volume_down
+                                    : Icons.volume_up)),
+                        color: AppColors.primarySoft,
+                        size: 16,
+                      ),
+                      SizedBox(
+                        width: 110,
+                        height: 24,
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            trackHeight: 2,
+                            thumbShape: const RoundSliderThumbShape(
+                                enabledThumbRadius: 6),
+                            overlayShape: const RoundSliderOverlayShape(
+                                overlayRadius: 12),
+                            activeTrackColor: AppColors.primaryText,
+                            inactiveTrackColor: Colors.white24,
+                            thumbColor: Colors.white,
+                          ),
+                          child: Slider(
+                            value: p.volume,
+                            min: 0.0,
+                            max: 1.5,
+                            semanticFormatterCallback: (v) =>
+                                "${(v * 100).round()}% volume",
+                            onChanged: (val) {
+                              service.setParticipantVolume(p.userId, val);
+                            },
                           ),
                         ),
-                        if (isSmall && !isVideoOnlyTile)
-                          Icon(
-                              p.volume == 0
-                                  ? Icons.volume_off
-                                  : Icons.volume_up,
-                              color: Colors.white70,
-                              size: 12),
-                      ],
-                    ),
-                    if (!isSmall && !isVideoOnlyTile) ...[
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          Icon(
-                            p.volume == 0
-                                ? Icons.volume_off
-                                : (p.volume < 0.4
-                                    ? Icons.volume_mute
-                                    : (p.volume < 0.9
-                                        ? Icons.volume_down
-                                        : Icons.volume_up)),
-                            color: AppColors.primarySoft,
-                            size: 14,
-                          ),
-                          Expanded(
-                            child: SizedBox(
-                              height: 20,
-                              child: SliderTheme(
-                                data: SliderTheme.of(context).copyWith(
-                                  trackHeight: 1.5,
-                                  thumbShape: const RoundSliderThumbShape(
-                                      enabledThumbRadius: 4),
-                                  overlayShape: const RoundSliderOverlayShape(
-                                      overlayRadius: 8),
-                                  activeTrackColor: AppColors.primary,
-                                  inactiveTrackColor: AppColors.outline,
-                                  thumbColor: AppColors.primary,
-                                ),
-                                child: Slider(
-                                  value: p.volume,
-                                  min: 0.0,
-                                  max: 1.5,
-                                  onChanged: (val) {
-                                    service.setParticipantVolume(p.userId, val);
-                                  },
-                                ),
-                              ),
-                            ),
-                          ),
-                          Text(
-                            "${(p.volume * 100).toInt()}%",
-                            style: const TextStyle(
-                                color: AppColors.textMuted, fontSize: 12),
-                          ),
-                        ],
+                      ),
+                      Text(
+                        "${(p.volume * 100).toInt()}%",
+                        style: const TextStyle(
+                            color: AppColors.textSecondary,
+                            fontSize: 12,
+                            fontFeatures: [FontFeature.tabularFigures()]),
                       ),
                     ],
                   ],
@@ -4321,12 +4324,15 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     bool warning = false,
     bool danger = false,
     bool wide = false,
+    String? label,
   }) {
     final double size = isMobile ? 44 : 48;
+    // "On" toggles are a violet tint, not solid violet, so the solid colours
+    // stay reserved for the one thing that must stand out: Leave.
     final Color bg = danger
         ? AppColors.danger
         : active
-            ? AppColors.primary
+            ? AppColors.primary.withOpacity(0.22)
             : warning
                 ? AppColors.danger.withOpacity(0.18)
                 : AppColors.surfaceRaised;
@@ -4334,8 +4340,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         ? AppColors.textMuted
         : warning
             ? AppColors.dangerText
-            : Colors.white;
-    return Tooltip(
+            : active
+                ? AppColors.primarySoft
+                : Colors.white;
+    final Widget button = Tooltip(
       message: tooltip,
       child: Semantics(
         button: true,
@@ -4349,9 +4357,11 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                   side: BorderSide(
                       color: warning
                           ? AppColors.danger.withOpacity(0.6)
-                          : (active || danger)
-                              ? Colors.transparent
-                              : AppColors.outline)),
+                          : active
+                              ? AppColors.primary.withOpacity(0.7)
+                              : danger
+                                  ? Colors.transparent
+                                  : AppColors.outline)),
           clipBehavior: Clip.antiAlias,
           child: InkWell(
             onTap: onPressed,
@@ -4364,7 +4374,36 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         ),
       ),
     );
+    // Text labels on desktop: icon-only controls make people hover to learn
+    // what each one does.
+    if (label == null || isMobile) return button;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        button,
+        const SizedBox(height: 6),
+        ExcludeSemantics(
+          child: Text(label,
+              style: TextStyle(
+                  color: warning
+                      ? AppColors.dangerText
+                      : active
+                          ? AppColors.primarySoft
+                          : AppColors.textSecondary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500)),
+        ),
+      ],
+    );
   }
+
+  /// Thin divider between groups of call controls (sound | camera | share).
+  Widget _controlGroupDivider(bool isMobile) => Container(
+        width: 1,
+        height: isMobile ? 28 : 32,
+        margin: EdgeInsets.symmetric(horizontal: isMobile ? 8 : 12),
+        color: AppColors.outline,
+      );
 
   /// Asks before leaving, since the leave button sits next to the camera
   /// toggle and ending a lesson by accident is costly.
@@ -4406,6 +4445,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
       children: [
         // Music mode = the guitar is sent unprocessed (noise suppression off).
         _callControlButton(
+          label: "Music mode",
           isMobile: isMobile,
           icon: Icons.graphic_eq,
           active: !service.noiseSuppressionEnabled,
@@ -4419,6 +4459,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         // Per-input controls (two-input audio interfaces)
         if (service.audioDevices.isNotEmpty) ...[
           _callControlButton(
+            label: "Inputs",
             isMobile: isMobile,
             icon: Icons.tune,
             active: service.channelMixerActive,
@@ -4429,15 +4470,17 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         ],
 
         _callControlButton(
+          label: service.isMuted ? "Unmute" : "Mute",
           isMobile: isMobile,
           icon: service.isMuted ? Icons.mic_off : Icons.mic,
           warning: service.isMuted,
           tooltip: service.isMuted ? "Unmute" : "Mute",
           onPressed: () => service.toggleMute(),
         ),
-        SizedBox(width: gap),
+        _controlGroupDivider(isMobile),
 
         _callControlButton(
+          label: service.isCameraOn ? "Camera" : "Camera off",
           isMobile: isMobile,
           icon: service.isCameraOn ? Icons.videocam : Icons.videocam_off,
           warning: !service.isCameraOn,
@@ -4448,6 +4491,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
         // Second Camera (picking hand)
         _callControlButton(
+          label: "Hand cam",
           isMobile: isMobile,
           icon: Icons.back_hand_outlined,
           active: service.isSecondCameraOn,
@@ -4456,9 +4500,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
               : 'Add a second camera (picking hand)',
           onPressed: () => _toggleSecondCamera(service),
         ),
-        SizedBox(width: gap),
+        _controlGroupDivider(isMobile),
 
         _callControlButton(
+          label: service.isScreenSharing ? "Stop share" : "Share",
           isMobile: isMobile,
           icon: service.isScreenSharing
               ? Icons.stop_screen_share_outlined
@@ -4482,6 +4527,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
         SizedBox(width: gap),
 
         _callControlButton(
+          label: "Chat",
           isMobile: isMobile,
           icon: Icons.chat_bubble_outline,
           active: _isChatOpen,
@@ -4504,6 +4550,7 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
         // Leave: asks first, so a stray click doesn't end the lesson.
         _callControlButton(
+          label: "Leave",
           isMobile: isMobile,
           icon: Icons.call_end,
           danger: true,
@@ -4516,13 +4563,10 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
 
     return Container(
       padding:
-          EdgeInsets.symmetric(horizontal: 24, vertical: isMobile ? 12 : 20),
+          EdgeInsets.symmetric(horizontal: 24, vertical: isMobile ? 12 : 14),
       decoration: const BoxDecoration(
         color: AppColors.surface,
-        borderRadius: BorderRadius.only(
-          topLeft: Radius.circular(24),
-          topRight: Radius.circular(24),
-        ),
+        border: Border(top: BorderSide(color: AppColors.outline)),
       ),
       child: isMobile
           ? Column(
@@ -4547,38 +4591,53 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     final bool isWide = screenWidth >= Breakpoints.wide;
     final bool isMobile = screenWidth < 600;
 
+    // Starting a lesson is the main job of this page, so it comes first
+    // (left on wide screens, top on phones); the schedule supports it.
     if (isWide) {
-      return Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24.0),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Expanded(
-                flex: 5,
-                child: _buildMeetingsDashboard(context, authService),
-              ),
-              const SizedBox(width: 32),
-              Expanded(
-                flex: 5,
-                child: _buildJoinRoomForm(context, webrtcService, authService,
-                    isMobile: false),
-              ),
-            ],
+      return SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(40, 36, 40, 40),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1040),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildHomeGreeting(authService),
+                const SizedBox(height: 28),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      flex: 6,
+                      child: _buildJoinRoomForm(
+                          context, webrtcService, authService,
+                          isMobile: false),
+                    ),
+                    const SizedBox(width: 24),
+                    Expanded(
+                      flex: 5,
+                      child: _buildMeetingsDashboard(context, authService),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       );
     } else {
-      return Center(
-        child: SingleChildScrollView(
-          padding: EdgeInsets.all(isMobile ? 12.0 : 24.0),
+      return SingleChildScrollView(
+        padding: EdgeInsets.all(isMobile ? 16.0 : 24.0),
+        child: Center(
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _buildMeetingsDashboard(context, authService),
-              const SizedBox(height: 24),
+              _buildHomeGreeting(authService),
+              const SizedBox(height: 20),
               _buildJoinRoomForm(context, webrtcService, authService,
                   isMobile: true),
+              const SizedBox(height: 20),
+              _buildMeetingsDashboard(context, authService),
             ],
           ),
         ),
@@ -4586,21 +4645,50 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     }
   }
 
+  /// Page heading for Home: who is signed in and what's next today.
+  Widget _buildHomeGreeting(AuthService auth) {
+    final hour = DateTime.now().hour;
+    final greeting = hour < 12
+        ? "Good morning"
+        : hour < 18
+            ? "Good afternoon"
+            : "Good evening";
+    final name = auth.currentUser?.displayName.trim() ?? '';
+    final today = _scheduledMeetings.where((m) {
+      final ts = m['scheduledTime'];
+      return ts is DateTime && DateUtils.isSameDay(ts, DateTime.now());
+    }).length;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          name.isEmpty ? greeting : "$greeting, $name",
+          style: const TextStyle(
+              color: Colors.white,
+              fontSize: 28,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.5),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          today == 0
+              ? "No lessons on your calendar today."
+              : today == 1
+                  ? "You have 1 lesson today."
+                  : "You have $today lessons today.",
+          style: const TextStyle(color: AppColors.textSecondary, fontSize: 15),
+        ),
+      ],
+    );
+  }
+
   Widget _buildMeetingsDashboard(BuildContext context, AuthService auth) {
     return Container(
-      constraints: const BoxConstraints(maxWidth: 480),
       padding: const EdgeInsets.all(24),
       decoration: BoxDecoration(
         color: AppColors.surface,
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: AppColors.outline, width: 1.5),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.4),
-            blurRadius: 24,
-            offset: const Offset(0, 12),
-          )
-        ],
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        border: Border.all(color: AppColors.outline),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -5481,23 +5569,15 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
     bool isDialog = false,
   }) {
     return Container(
-      constraints: const BoxConstraints(maxWidth: 440),
       padding: isDialog
           ? const EdgeInsets.all(8.0)
-          : EdgeInsets.all(isMobile ? 16.0 : 32.0),
+          : EdgeInsets.all(isMobile ? 20.0 : 28.0),
       decoration: isDialog
           ? null
           : BoxDecoration(
               color: AppColors.surface,
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(color: AppColors.outline, width: 1.5),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withOpacity(0.4),
-                  blurRadius: 24,
-                  offset: const Offset(0, 12),
-                )
-              ],
+              borderRadius: BorderRadius.circular(AppRadius.lg),
+              border: Border.all(color: AppColors.outline),
             ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -5630,29 +5710,33 @@ class _RoomScreenState extends State<RoomScreen> with TickerProviderStateMixin {
                       const Text("Class size", style: _fieldLabelStyle),
                       const SizedBox(height: 8),
                       Container(
+                        height: 48,
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         decoration: BoxDecoration(
                           color: AppColors.surfaceRaised,
-                          borderRadius: BorderRadius.circular(10),
+                          borderRadius: BorderRadius.circular(AppRadius.md),
                         ),
-                        child: DropdownButton<int>(
-                          dropdownColor: AppColors.surfaceRaised,
-                          value: _maxParticipants,
-                          items: [2, 3, 4, 5].map((val) {
-                            return DropdownMenuItem<int>(
-                              value: val,
-                              child: Text("Up to $val people",
-                                  style: const TextStyle(
-                                      color: Colors.white, fontSize: 13)),
-                            );
-                          }).toList(),
-                          onChanged: (newVal) {
-                            if (newVal != null) {
-                              setState(() {
-                                _maxParticipants = newVal;
-                              });
-                            }
-                          },
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<int>(
+                            isExpanded: true,
+                            dropdownColor: AppColors.surfaceRaised,
+                            value: _maxParticipants,
+                            items: [2, 3, 4, 5].map((val) {
+                              return DropdownMenuItem<int>(
+                                value: val,
+                                child: Text("Up to $val people",
+                                    style: const TextStyle(
+                                        color: Colors.white, fontSize: 14)),
+                              );
+                            }).toList(),
+                            onChanged: (newVal) {
+                              if (newVal != null) {
+                                setState(() {
+                                  _maxParticipants = newVal;
+                                });
+                              }
+                            },
+                          ),
                         ),
                       ),
                     ],
