@@ -1,6 +1,17 @@
 import 'package:flutter/material.dart';
 
-/// ChordChat design tokens.
+/// Font families bundled in assets/fonts (Latin subsets, SIL OFL).
+class AppFonts {
+  AppFonts._();
+
+  /// Body text, labels and controls.
+  static const body = 'InstrumentSans';
+
+  /// Headings, the wordmark and big numbers.
+  static const display = 'BricolageGrotesque';
+}
+
+/// ChordChat design tokens: "Amp room", warm dark wood with tube-amp amber.
 ///
 /// Every colour in the UI comes from here: use these instead of hex literals,
 /// so the brand can change in one place. Contrast notes are against
@@ -9,57 +20,61 @@ class AppColors {
   AppColors._();
 
   // Brand
-  /// ChordChat violet. Filled buttons, selection, focus rings.
-  /// White text on it is 5.7:1.
-  static const primary = Color(0xFF7C3AED);
+  /// ChordChat amber. Filled buttons, selection, focus rings.
+  /// Use [onPrimary] for text on it (8.5:1); white on amber fails contrast.
+  static const primary = Color(0xFFE9A23B);
 
-  /// Darker violet for pressed states and gradient ends.
-  static const primaryStrong = Color(0xFF6D28D9);
+  /// Darker amber for pressed states.
+  static const primaryStrong = Color(0xFFC9831F);
 
-  /// Violet for text and small icons on dark surfaces (7:1).
-  static const primaryText = Color(0xFFA78BFA);
+  /// Text and icons on an amber fill.
+  static const onPrimary = Color(0xFF1C1206);
 
-  /// Pale violet for text on violet-tinted surfaces.
-  static const primarySoft = Color(0xFFC4B5FD);
+  /// Amber for text and small icons on dark surfaces (9:1).
+  static const primaryText = Color(0xFFF2B55C);
+
+  /// Pale amber for text on amber-tinted surfaces.
+  static const primarySoft = Color(0xFFF6CD8C);
+
+  /// Background of your own chat messages.
+  static const selfBubble = Color(0xFF3D2C17);
 
   // Surfaces, darkest first
-  static const background = Color(0xFF0B0B12);
-  static const sidebar = Color(0xFF0F0F17);
-  static const surface = Color(0xFF14141E);
-  static const surfaceRaised = Color(0xFF1C1C29);
-  static const outline = Color(0xFF2A2A3B);
+  static const background = Color(0xFF15110E);
+  static const sidebar = Color(0xFF1B1612);
+  static const surface = Color(0xFF231C17);
+  static const surfaceRaised = Color(0xFF2E251E);
+  static const outline = Color(0xFF3D3229);
 
   // Text
-  static const textPrimary = Colors.white;
+  /// Warm off-white, easier on the eyes than pure white (14:1).
+  static const textPrimary = Color(0xFFF4EBDD);
 
-  /// Secondary text, labels and hints (6.4:1).
-  static const textSecondary = Color(0xFFA9A9BC);
+  /// Secondary text, labels and hints (7:1).
+  static const textSecondary = Color(0xFFB5A693);
 
   /// Lowest-emphasis text that still passes 4.5:1, even on [surfaceRaised].
-  static const textMuted = Color(0xFF8B8BA0);
+  static const textMuted = Color(0xFFAA9982);
 
   // Status
-  static const success = Color(0xFF10B981);
-  static const successText = Color(0xFF34D399);
-  static const warning = Color(0xFFF59E0B);
-  static const warningText = Color(0xFFFBBF24);
-  static const danger = Color(0xFFEF4444);
-  static const dangerText = Color(0xFFFCA5A5);
+  static const success = Color(0xFF5FA85A);
+  static const successText = Color(0xFF93C98A);
+  // Warning is orange so it never reads as the amber brand colour.
+  static const warning = Color(0xFFE0703A);
+  static const warningText = Color(0xFFF0A06A);
+  static const danger = Color(0xFFD9372B);
+  static const dangerText = Color(0xFFF59A8F);
 
-  /// Brand gradient for the few hero accents (logo tile, avatar rings).
-  static const brandGradient = LinearGradient(
-    begin: Alignment.topLeft,
-    end: Alignment.bottomRight,
-    colors: [Color(0xFF8B5CF6), primaryStrong],
-  );
+  /// Fill for the few hero accents (camera-off avatar). Kept flat on purpose.
+  static const brandGradient = LinearGradient(colors: [primary, primary]);
 }
 
 /// Corner radii.
 class AppRadius {
   AppRadius._();
   static const double sm = 8;
-  static const double md = 12;
-  static const double lg = 16;
+  static const double md = 10;
+  static const double lg = 14;
 }
 
 /// Named screen-width breakpoints, so every layout switches at the same widths.
@@ -143,14 +158,14 @@ class AppPalette extends ThemeExtension<AppPalette> {
   }
 }
 
-/// The app's one theme: ChordChat violet on near-black, set in Inter.
+/// The app's one theme: amber on warm dark, Instrument Sans with Bricolage Grotesque headings.
 ThemeData buildAppTheme() {
   final scheme = ColorScheme.fromSeed(
     seedColor: AppColors.primary,
     brightness: Brightness.dark,
   ).copyWith(
     primary: AppColors.primary,
-    onPrimary: Colors.white,
+    onPrimary: AppColors.onPrimary,
     secondary: AppColors.primaryText,
     surface: AppColors.surface,
     onSurface: AppColors.textPrimary,
@@ -167,7 +182,7 @@ ThemeData buildAppTheme() {
   final base = ThemeData(
     useMaterial3: true,
     colorScheme: scheme,
-    fontFamily: 'Inter',
+    fontFamily: AppFonts.body,
     scaffoldBackgroundColor: AppColors.background,
     canvasColor: AppColors.background,
     dividerColor: AppColors.outline,
@@ -181,17 +196,27 @@ ThemeData buildAppTheme() {
       );
 
   return base.copyWith(
-    textTheme: base.textTheme.apply(
-      bodyColor: AppColors.textPrimary,
-      displayColor: AppColors.textPrimary,
-    ),
+    textTheme: base.textTheme
+        .apply(
+          bodyColor: AppColors.textPrimary,
+          displayColor: AppColors.textPrimary,
+        )
+        .copyWith(
+          displayLarge: base.textTheme.displayLarge?.copyWith(fontFamily: AppFonts.display),
+          displayMedium: base.textTheme.displayMedium?.copyWith(fontFamily: AppFonts.display),
+          displaySmall: base.textTheme.displaySmall?.copyWith(fontFamily: AppFonts.display),
+          headlineLarge: base.textTheme.headlineLarge?.copyWith(fontFamily: AppFonts.display),
+          headlineMedium: base.textTheme.headlineMedium?.copyWith(fontFamily: AppFonts.display),
+          headlineSmall: base.textTheme.headlineSmall?.copyWith(fontFamily: AppFonts.display),
+          titleLarge: base.textTheme.titleLarge?.copyWith(fontFamily: AppFonts.display),
+        ),
     appBarTheme: const AppBarTheme(
       backgroundColor: AppColors.background,
       surfaceTintColor: Colors.transparent,
       elevation: 0,
       titleTextStyle: TextStyle(
-        fontFamily: 'Inter',
-        fontSize: 16,
+        fontFamily: AppFonts.display,
+        fontSize: 17,
         fontWeight: FontWeight.w600,
         color: AppColors.textPrimary,
       ),
@@ -213,12 +238,12 @@ ThemeData buildAppTheme() {
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
         backgroundColor: AppColors.primary,
-        foregroundColor: Colors.white,
+        foregroundColor: AppColors.onPrimary,
         minimumSize: const Size(44, 44),
         shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(AppRadius.md)),
         textStyle: const TextStyle(
-            fontFamily: 'Inter', fontWeight: FontWeight.w600, fontSize: 15),
+            fontFamily: AppFonts.body, fontWeight: FontWeight.w700, fontSize: 15),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
@@ -244,7 +269,7 @@ ThemeData buildAppTheme() {
     ),
     switchTheme: SwitchThemeData(
       thumbColor: WidgetStateProperty.resolveWith((s) =>
-          s.contains(WidgetState.selected) ? Colors.white : AppColors.textMuted),
+          s.contains(WidgetState.selected) ? AppColors.onPrimary : AppColors.textMuted),
       trackColor: WidgetStateProperty.resolveWith((s) =>
           s.contains(WidgetState.selected)
               ? AppColors.primary

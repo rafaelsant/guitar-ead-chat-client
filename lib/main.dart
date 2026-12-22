@@ -127,7 +127,7 @@ class _LoginScreenState extends State<LoginScreen> {
           gradient: RadialGradient(
             center: Alignment(0, -0.6),
             radius: 1.1,
-            colors: [Color(0xFF1D1333), AppColors.background],
+            colors: [AppColors.surface, AppColors.background],
           ),
         ),
         child: Center(
@@ -173,6 +173,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                   _isSignUp ? "Create your account" : "Sign in",
                                   style: const TextStyle(
                                     color: AppColors.textPrimary,
+                                    fontFamily: AppFonts.display,
                                     fontSize: 22,
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -252,7 +253,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                       width: 22,
                                       height: 22,
                                       child: CircularProgressIndicator(
-                                          color: Colors.white, strokeWidth: 2.5),
+                                          color: AppColors.onPrimary, strokeWidth: 2.5),
                                     )
                                   : Text(_isSignUp ? "Create account" : "Sign in"),
                             ),

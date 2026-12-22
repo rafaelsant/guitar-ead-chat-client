@@ -202,10 +202,10 @@ class _EmailChipInputState extends State<EmailChipInput> {
                   InputChip(
                     label: Text(email,
                         style: const TextStyle(
-                            color: Colors.white, fontSize: 13)),
+                            color: AppColors.textPrimary, fontSize: 13)),
                     backgroundColor: accent.withOpacity(0.2),
                     side: BorderSide(color: accent.withOpacity(0.5)),
-                    deleteIconColor: Colors.white70,
+                    deleteIconColor: AppColors.textSecondary,
                     deleteButtonTooltipMessage: 'Remove $email',
                     visualDensity: VisualDensity.compact,
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -220,7 +220,7 @@ class _EmailChipInputState extends State<EmailChipInput> {
                       autofocus: widget.autofocus,
                       keyboardType: TextInputType.emailAddress,
                       autocorrect: false,
-                      style: const TextStyle(color: Colors.white, fontSize: 14),
+                      style: const TextStyle(color: AppColors.textPrimary, fontSize: 14),
                       decoration: InputDecoration(
                         isDense: true,
                         filled: false,
