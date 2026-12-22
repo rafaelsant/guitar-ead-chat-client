@@ -89,6 +89,7 @@ class ChordChatWordmark extends StatelessWidget {
                 style: const TextStyle(color: AppColors.primaryText)),
           ]),
           style: TextStyle(
+            fontFamily: AppFonts.display,
             fontSize: fontSize,
             fontWeight: FontWeight.w700,
             letterSpacing: -0.3,
